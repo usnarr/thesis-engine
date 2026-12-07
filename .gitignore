@@ -1,0 +1,29 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Store, LLM cache and Phoenix data
+data/
+*.duckdb
+*.duckdb.wal
+cache/
+.phoenix/
+
+# Private material. This repo is public.
+specs/
+plans/
+*Plan*.md
+theses/
+*.thesis.yaml
+uploads/
+private/
+.env
+.env.*
+*.pem
+*.key
+
+# Agent rules stay local. The private specs repo holds the copy.
+AGENTS.md
+CLAUDE.md

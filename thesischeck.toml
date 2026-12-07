@@ -1,0 +1,28 @@
+# Relative paths resolve against this file's directory.
+# Set THESISCHECK_CONFIG to use another file.
+
+store_path = "data/thesischeck.duckdb"
+cache_path = "cache"
+privacy_mode = "cloud"
+
+phoenix_base_url = "http://127.0.0.1:6006"
+phoenix_dir = ".phoenix"
+otlp_endpoint = "http://127.0.0.1:6006/v1/traces"
+project_name = "thesischeck"
+
+api_host = "127.0.0.1"
+api_port = 8000
+cors_origins = ["http://localhost:5173"]
+
+[models]
+parse = "ollama/llama3.1:8b"
+extract = "ollama/llama3.1:8b"
+research = "anthropic/claude-sonnet-4-5"
+write = "anthropic/claude-sonnet-4-5"
+chat = "anthropic/claude-sonnet-4-5"
+judge = "anthropic/claude-opus-4-5"
+embed = "ollama/nomic-embed-text"
+
+[limits]
+max_steps = 8
+max_cost_usd = 0.50

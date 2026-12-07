@@ -1,0 +1,8 @@
+version: 1
+cases:
+  - ticker: DEMO
+    reason: Revenue grows faster than costs.
+    min_claims: 1
+  - ticker: DEMO
+    reason: Margins expand as the new plant ramps up.
+    min_claims: 1
