@@ -3,6 +3,7 @@ name = "thesischeck"
 version = "0.1.0"
 description = "Fundamentals and thesis-testing engine for US stocks."
 requires-python = ">=3.12,<3.13"
+license = "MIT"
 dependencies = [
     "duckdb",
     "fastapi",
