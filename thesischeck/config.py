@@ -1,3 +1,4 @@
+import datetime as dt
 import os
 import re
 import tomllib
@@ -42,6 +43,55 @@ class Limits(Section):
     max_tokens: int = 200_000
 
 
+class Edgar(Section):
+    user_agent: str | None = None
+    rate_per_s: float = 10
+    forms: tuple[str, ...] = ("10-K", "10-Q", "10-K/A", "10-Q/A")
+
+
+class Fetch(Section):
+    offline: bool = False
+    retries: int = 3
+    timeout_s: float = 30
+    rate_per_s: float = 5
+
+
+class FredSeries(Section):
+    id: str
+    scale: float
+
+
+class Fred(Section):
+    api_key_env: str = "FRED_API_KEY"
+    lag_days: int = 1
+    series: dict[str, FredSeries] = {
+        "us10y": FredSeries(id="DGS10", scale=0.01),
+        "us2y": FredSeries(id="DGS2", scale=0.01),
+        "us3m": FredSeries(id="DGS3MO", scale=0.01),
+        "vix": FredSeries(id="VIXCLS", scale=1),
+    }
+
+
+class Prices(Section):
+    start: dt.date = dt.date(2010, 1, 1)
+
+
+class Sectors(Section):
+    etf: dict[str, str] = {
+        "Communication Services": "XLC",
+        "Consumer Discretionary": "XLY",
+        "Consumer Staples": "XLP",
+        "Energy": "XLE",
+        "Financials": "XLF",
+        "Health Care": "XLV",
+        "Industrials": "XLI",
+        "Information Technology": "XLK",
+        "Materials": "XLB",
+        "Real Estate": "XLRE",
+        "Utilities": "XLU",
+    }
+
+
 class Config(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -50,6 +100,11 @@ class Config(BaseModel):
     privacy_mode: Literal["cloud", "local"] = "cloud"
     models: Models
     limits: Limits = Limits()
+    edgar: Edgar = Edgar()
+    fetch: Fetch = Fetch()
+    fred: Fred = Fred()
+    prices: Prices = Prices()
+    sectors: Sectors = Sectors()
     phoenix_base_url: str = "http://127.0.0.1:6006"
     phoenix_dir: Path = Path(".phoenix")
     otlp_endpoint: str = "http://127.0.0.1:6006/v1/traces"

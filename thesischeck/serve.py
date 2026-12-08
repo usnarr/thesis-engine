@@ -58,9 +58,9 @@ Store = Annotated[duckdb.DuckDBPyConnection, Depends(open_store)]
 def list_router_modules() -> tuple[ModuleType, ...]:
     """Return the modules whose `router` the app includes. A slice adds one line here."""
     # Slice modules may import serve, so they load inside this function.
-    from thesischeck import demo
+    from thesischeck import api_facts, demo
 
-    return (demo,)
+    return (demo, api_facts)
 
 
 def create_app(config: Config, exporter: SpanExporter | None = None) -> FastAPI:

@@ -13,11 +13,13 @@ dependencies = [
     "opentelemetry-api",
     "opentelemetry-exporter-otlp-proto-http",
     "opentelemetry-sdk",
+    "pandas",
     "pydantic",
     "pyyaml",
     "rich",
     "typer",
     "uvicorn",
+    "yfinance==1.8.0",
 ]
 
 [project.scripts]

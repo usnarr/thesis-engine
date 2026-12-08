@@ -131,7 +131,9 @@ class RoleUsage(BaseModel):
 def list_table_modules() -> tuple[ModuleType, ...]:
     """Return the slice modules whose `DDL` joins the schema. A slice adds one line here."""
     # Slice modules import store, so they load inside this function, not at the top of the file.
-    return ()
+    from thesischeck import companies, facts, fetch, macro, prices
+
+    return (companies, facts, fetch, macro, prices)
 
 
 def connect(path: Path) -> duckdb.DuckDBPyConnection:

@@ -26,3 +26,52 @@ embed = "ollama/nomic-embed-text"
 [limits]
 max_steps = 8
 max_cost_usd = 0.50
+
+# EDGAR asks for a contact in the User-Agent. Set edgar.user_agent in a local config, not here.
+[edgar]
+rate_per_s = 10
+forms = ["10-K", "10-Q", "10-K/A", "10-Q/A"]
+
+[fetch]
+offline = false
+retries = 3
+timeout_s = 30
+rate_per_s = 5
+
+[prices]
+start = 2010-01-01
+
+[fred]
+api_key_env = "FRED_API_KEY"
+lag_days = 1
+
+[fred.series.us10y]
+id = "DGS10"
+scale = 0.01
+
+[fred.series.us2y]
+id = "DGS2"
+scale = 0.01
+
+[fred.series.us3m]
+id = "DGS3MO"
+scale = 0.01
+
+[fred.series.vix]
+id = "VIXCLS"
+scale = 1
+
+[sectors]
+
+[sectors.etf]
+"Communication Services" = "XLC"
+"Consumer Discretionary" = "XLY"
+"Consumer Staples" = "XLP"
+"Energy" = "XLE"
+"Financials" = "XLF"
+"Health Care" = "XLV"
+"Industrials" = "XLI"
+"Information Technology" = "XLK"
+"Materials" = "XLB"
+"Real Estate" = "XLRE"
+"Utilities" = "XLU"

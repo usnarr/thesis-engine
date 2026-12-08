@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Any
 
 import duckdb
+import httpx
 import pytest
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -79,3 +80,18 @@ def session(
 ) -> Iterator[llm.Session]:
     with llm.open_run(config, con, tracer, kind="test") as session:
         yield session
+
+
+@pytest.fixture
+def cfg(config: Config) -> Config:
+    return config.model_copy(update={"fetch": config.fetch.model_copy(update={"offline": True})})
+
+
+@pytest.fixture
+def client(cfg: Config) -> Iterator[httpx.Client]:
+    from thesischeck import fetch
+
+    transport = httpx.MockTransport(lambda request: httpx.Response(404))
+    client = fetch.connect(cfg, transport=transport)
+    yield client
+    client.close()
