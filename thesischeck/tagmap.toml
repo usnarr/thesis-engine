@@ -1,0 +1,416 @@
+# XBRL concept to metric name. One table per metric, in statement order.
+# `entries` is the fallback order: the first entry that resolves for a period wins.
+# An entry is one `tag` with an optional `sign`, or a `sum` of tags and metrics.
+# A sum part with `optional = true` counts as zero when it is absent.
+# Outflows and costs are positive. `working_capital_change` is positive when it adds cash.
+
+# Income statement
+
+[revenue]
+label = "Revenue"
+statement = "income"
+kind = "flow"
+unit = "USD"
+entries = [
+  { tag = "us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax" },
+  { tag = "us-gaap:Revenues" },
+  { tag = "us-gaap:SalesRevenueNet" },
+  { tag = "us-gaap:RevenueFromContractWithCustomerIncludingAssessedTax" },
+]
+
+[cost_of_revenue]
+label = "Cost of revenue"
+statement = "income"
+kind = "flow"
+unit = "USD"
+not_applicable_sic = ["60", "61", "62", "63", "64"]
+entries = [
+  { tag = "us-gaap:CostOfRevenue" },
+  { tag = "us-gaap:CostOfGoodsAndServicesSold" },
+  { tag = "us-gaap:CostOfGoodsSold" },
+]
+
+[gross_profit]
+label = "Gross profit"
+statement = "income"
+kind = "flow"
+unit = "USD"
+not_applicable_sic = ["60", "61", "62", "63", "64"]
+entries = [
+  { tag = "us-gaap:GrossProfit" },
+  { sum = [{ metric = "revenue" }, { metric = "cost_of_revenue", sign = -1 }] },
+]
+
+[rd]
+label = "Research and development"
+statement = "income"
+kind = "flow"
+unit = "USD"
+entries = [
+  { tag = "us-gaap:ResearchAndDevelopmentExpense" },
+]
+
+[sga]
+label = "Selling, general and administrative"
+statement = "income"
+kind = "flow"
+unit = "USD"
+entries = [
+  { tag = "us-gaap:SellingGeneralAndAdministrativeExpense" },
+  { sum = [
+    { tag = "us-gaap:SellingAndMarketingExpense" },
+    { tag = "us-gaap:GeneralAndAdministrativeExpense" },
+  ] },
+]
+
+[operating_income]
+label = "Operating income"
+statement = "income"
+kind = "flow"
+unit = "USD"
+entries = [
+  { tag = "us-gaap:OperatingIncomeLoss" },
+]
+
+[interest_expense]
+label = "Interest expense"
+statement = "income"
+kind = "flow"
+unit = "USD"
+entries = [
+  { tag = "us-gaap:InterestExpense" },
+  { tag = "us-gaap:InterestExpenseNonoperating" },
+  { tag = "us-gaap:InterestExpenseDebt" },
+]
+
+[pretax_income]
+label = "Income before income taxes"
+statement = "income"
+kind = "flow"
+unit = "USD"
+entries = [
+  { tag = "us-gaap:IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest" },
+  { tag = "us-gaap:IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments" },
+]
+
+[tax]
+label = "Income tax expense"
+statement = "income"
+kind = "flow"
+unit = "USD"
+entries = [
+  { tag = "us-gaap:IncomeTaxExpenseBenefit" },
+]
+
+[net_income]
+label = "Net income"
+statement = "income"
+kind = "flow"
+unit = "USD"
+entries = [
+  { tag = "us-gaap:NetIncomeLoss" },
+  { tag = "us-gaap:ProfitLoss" },
+]
+
+[eps_diluted]
+label = "Diluted EPS"
+statement = "income"
+kind = "per_share"
+unit = "USD/shares"
+entries = [
+  { tag = "us-gaap:EarningsPerShareDiluted" },
+]
+
+[shares_diluted]
+label = "Diluted weighted average shares"
+statement = "income"
+kind = "average"
+unit = "shares"
+entries = [
+  { tag = "us-gaap:WeightedAverageNumberOfDilutedSharesOutstanding" },
+]
+
+# Cash flow statement
+
+[cfo]
+label = "Cash from operations"
+statement = "cash_flow"
+kind = "flow"
+unit = "USD"
+entries = [
+  { tag = "us-gaap:NetCashProvidedByUsedInOperatingActivities" },
+  { tag = "us-gaap:NetCashProvidedByUsedInOperatingActivitiesContinuingOperations" },
+]
+
+[da]
+label = "Depreciation and amortization"
+statement = "cash_flow"
+kind = "flow"
+unit = "USD"
+entries = [
+  { tag = "us-gaap:DepreciationDepletionAndAmortization" },
+  { tag = "us-gaap:DepreciationAndAmortization" },
+  { tag = "us-gaap:DepreciationAmortizationAndOther" },
+]
+
+[sbc]
+label = "Stock-based compensation"
+statement = "cash_flow"
+kind = "flow"
+unit = "USD"
+entries = [
+  { tag = "us-gaap:ShareBasedCompensation" },
+  { tag = "us-gaap:AllocatedShareBasedCompensationExpense" },
+]
+
+# The tag is positive when operating capital grows, which uses cash.
+[working_capital_change]
+label = "Change in working capital"
+statement = "cash_flow"
+kind = "flow"
+unit = "USD"
+entries = [
+  { tag = "us-gaap:IncreaseDecreaseInOperatingCapital", sign = -1 },
+]
+
+[capex]
+label = "Capital expenditures"
+statement = "cash_flow"
+kind = "flow"
+unit = "USD"
+entries = [
+  { tag = "us-gaap:PaymentsToAcquirePropertyPlantAndEquipment" },
+  { tag = "us-gaap:PaymentsToAcquireProductiveAssets" },
+]
+
+[acquisitions]
+label = "Acquisitions, net of cash acquired"
+statement = "cash_flow"
+kind = "flow"
+unit = "USD"
+entries = [
+  { tag = "us-gaap:PaymentsToAcquireBusinessesNetOfCashAcquired" },
+]
+
+[buybacks]
+label = "Share repurchases"
+statement = "cash_flow"
+kind = "flow"
+unit = "USD"
+entries = [
+  { tag = "us-gaap:PaymentsForRepurchaseOfCommonStock" },
+]
+
+[dividends]
+label = "Dividends paid"
+statement = "cash_flow"
+kind = "flow"
+unit = "USD"
+entries = [
+  { tag = "us-gaap:PaymentsOfDividends" },
+  { tag = "us-gaap:PaymentsOfDividendsCommonStock" },
+]
+
+[debt_issued]
+label = "Debt issued"
+statement = "cash_flow"
+kind = "flow"
+unit = "USD"
+entries = [
+  { tag = "us-gaap:ProceedsFromIssuanceOfLongTermDebt" },
+  { tag = "us-gaap:ProceedsFromIssuanceOfDebt" },
+]
+
+[debt_repaid]
+label = "Debt repaid"
+statement = "cash_flow"
+kind = "flow"
+unit = "USD"
+entries = [
+  { tag = "us-gaap:RepaymentsOfLongTermDebt" },
+  { tag = "us-gaap:RepaymentsOfDebt" },
+]
+
+# Balance sheet
+
+[cash]
+label = "Cash and marketable securities"
+statement = "balance"
+kind = "stock"
+unit = "USD"
+entries = [
+  { sum = [
+    { tag = "us-gaap:CashCashEquivalentsAndShortTermInvestments" },
+    { tag = "us-gaap:MarketableSecuritiesNoncurrent", optional = true },
+  ] },
+  { sum = [
+    { tag = "us-gaap:CashAndCashEquivalentsAtCarryingValue" },
+    { tag = "us-gaap:MarketableSecuritiesCurrent", optional = true },
+    { tag = "us-gaap:ShortTermInvestments", optional = true },
+    { tag = "us-gaap:MarketableSecuritiesNoncurrent", optional = true },
+  ] },
+]
+
+[receivables]
+label = "Accounts receivable"
+statement = "balance"
+kind = "stock"
+unit = "USD"
+entries = [
+  { tag = "us-gaap:AccountsReceivableNetCurrent" },
+]
+
+[inventory]
+label = "Inventory"
+statement = "balance"
+kind = "stock"
+unit = "USD"
+not_applicable_sic = ["60", "61", "62", "63", "64"]
+entries = [
+  { tag = "us-gaap:InventoryNet" },
+]
+
+[current_assets]
+label = "Total current assets"
+statement = "balance"
+kind = "stock"
+unit = "USD"
+not_applicable_sic = ["60", "61", "62", "63", "64"]
+entries = [
+  { tag = "us-gaap:AssetsCurrent" },
+]
+
+[ppe_gross]
+label = "Gross property, plant and equipment"
+statement = "balance"
+kind = "stock"
+unit = "USD"
+entries = [
+  { tag = "us-gaap:PropertyPlantAndEquipmentGross" },
+]
+
+[ppe_net]
+label = "Net property, plant and equipment"
+statement = "balance"
+kind = "stock"
+unit = "USD"
+entries = [
+  { tag = "us-gaap:PropertyPlantAndEquipmentNet" },
+]
+
+[goodwill]
+label = "Goodwill"
+statement = "balance"
+kind = "stock"
+unit = "USD"
+entries = [
+  { tag = "us-gaap:Goodwill" },
+]
+
+[total_assets]
+label = "Total assets"
+statement = "balance"
+kind = "stock"
+unit = "USD"
+entries = [
+  { tag = "us-gaap:Assets" },
+]
+
+[payables]
+label = "Accounts payable"
+statement = "balance"
+kind = "stock"
+unit = "USD"
+entries = [
+  { tag = "us-gaap:AccountsPayableCurrent" },
+]
+
+[deferred_revenue]
+label = "Deferred revenue"
+statement = "balance"
+kind = "stock"
+unit = "USD"
+entries = [
+  { tag = "us-gaap:ContractWithCustomerLiability" },
+  { sum = [
+    { tag = "us-gaap:ContractWithCustomerLiabilityCurrent" },
+    { tag = "us-gaap:ContractWithCustomerLiabilityNoncurrent", optional = true },
+  ] },
+  { tag = "us-gaap:DeferredRevenue" },
+]
+
+[current_liabilities]
+label = "Total current liabilities"
+statement = "balance"
+kind = "stock"
+unit = "USD"
+not_applicable_sic = ["60", "61", "62", "63", "64"]
+entries = [
+  { tag = "us-gaap:LiabilitiesCurrent" },
+]
+
+# Short-term plus long-term debt. Leases are a separate metric.
+[debt]
+label = "Total debt"
+statement = "balance"
+kind = "stock"
+unit = "USD"
+entries = [
+  { tag = "us-gaap:DebtLongtermAndShorttermCombinedAmount" },
+  { sum = [
+    { tag = "us-gaap:LongTermDebtNoncurrent" },
+    { tag = "us-gaap:LongTermDebtCurrent", optional = true },
+    { tag = "us-gaap:ShortTermBorrowings", optional = true },
+  ] },
+]
+
+[leases]
+label = "Lease liabilities"
+statement = "balance"
+kind = "stock"
+unit = "USD"
+entries = [
+  { sum = [
+    { tag = "us-gaap:OperatingLeaseLiability" },
+    { tag = "us-gaap:FinanceLeaseLiability", optional = true },
+  ] },
+]
+
+[equity]
+label = "Stockholders' equity"
+statement = "balance"
+kind = "stock"
+unit = "USD"
+entries = [
+  { tag = "us-gaap:StockholdersEquity" },
+]
+
+# Other
+
+[purchase_obligations]
+label = "Purchase obligations"
+statement = "other"
+kind = "stock"
+unit = "USD"
+entries = [
+  { tag = "us-gaap:PurchaseObligation" },
+  { tag = "us-gaap:UnrecordedUnconditionalPurchaseObligationBalanceSheetAmount" },
+]
+
+[remaining_performance_obligations]
+label = "Remaining performance obligations"
+statement = "other"
+kind = "stock"
+unit = "USD"
+entries = [
+  { tag = "us-gaap:RevenueRemainingPerformanceObligation" },
+]
+
+[shares_outstanding]
+label = "Shares outstanding"
+statement = "other"
+kind = "cover"
+unit = "shares"
+entries = [
+  { tag = "dei:EntityCommonStockSharesOutstanding" },
+]

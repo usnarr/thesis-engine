@@ -1,0 +1,14 @@
+{
+  "realtime_start": "2024-06-10",
+  "realtime_end": "2024-06-10",
+  "observation_start": "2024-06-03",
+  "observation_end": "2024-06-06",
+  "units": "lin",
+  "count": 4,
+  "observations": [
+    {"realtime_start": "2024-06-10", "realtime_end": "2024-06-10", "date": "2024-06-03", "value": "4.41"},
+    {"realtime_start": "2024-06-10", "realtime_end": "2024-06-10", "date": "2024-06-04", "value": "4.33"},
+    {"realtime_start": "2024-06-10", "realtime_end": "2024-06-10", "date": "2024-06-05", "value": "."},
+    {"realtime_start": "2024-06-10", "realtime_end": "2024-06-10", "date": "2024-06-06", "value": "4.28"}
+  ]
+}

@@ -1,10 +1,14 @@
 import datetime as dt
+import json
+import math
+import os
 
 import duckdb
 import pandas as pd
 from pydantic import BaseModel, computed_field
 
-from thesischeck.companies import LoadResult
+from thesischeck.companies import LoadResult, NotLoaded
+from thesischeck.config import ConfigError
 from thesischeck.fetch import Client
 
 DDL = """
@@ -17,6 +21,9 @@ CREATE TABLE IF NOT EXISTS macro (
     PRIMARY KEY (name, "date")
 );
 """
+
+FRED_URL = "https://api.stlouisfed.org/fred/series/observations"
+SOURCE = "fred"
 
 
 class MacroPoint(BaseModel):
@@ -31,6 +38,40 @@ class MacroPoint(BaseModel):
         return f"macro:{self.name}:{self.date.isoformat()}"
 
 
+def parse_observations(body: bytes, scale: float, lag: dt.timedelta) -> tuple[list[tuple], int]:
+    """Return (date, value, known_at) rows and the number of dropped observations."""
+    rows: list[tuple[dt.date, float, dt.date]] = []
+    dropped = 0
+    for item in json.loads(body)["observations"]:
+        try:
+            value = float(item["value"]) * scale
+            day = dt.date.fromisoformat(item["date"])
+        except ValueError:
+            dropped += 1
+            continue
+        if not math.isfinite(value):
+            dropped += 1
+            continue
+        rows.append((day, value, day + lag))
+    return rows, dropped
+
+
+def count_rows(con: duckdb.DuckDBPyConnection, name: str) -> int:
+    row = con.execute("SELECT count(*) FROM macro WHERE name = ?", [name]).fetchone()
+    return row[0] if row else 0
+
+
+def is_fresh(con: duckdb.DuckDBPyConnection, name: str, max_age: dt.timedelta | None) -> bool:
+    if max_age is None:
+        return False
+    row = con.execute(
+        "SELECT loaded_at FROM loads WHERE source = 'macro' AND \"key\" = ?", [name]
+    ).fetchone()
+    if row is None:
+        return False
+    return dt.datetime.now(dt.UTC).replace(tzinfo=None) - row[0] < max_age
+
+
 def load(
     con: duckdb.DuckDBPyConnection,
     client: Client,
@@ -40,9 +81,71 @@ def load(
 ) -> list[LoadResult]:
     """Fetch the named series, or every configured series if `names` is None, and store them.
 
-    Return one `LoadResult` per series.
+    Return one `LoadResult` per series. A series loaded within `max_age` is skipped.
+    Raise `ConfigError` for a name that config does not map, or if the API key variable is unset.
     """
-    raise NotImplementedError
+    fred = client.cfg.fred
+    names = list(fred.series) if names is None else names
+    for name in names:
+        if name not in fred.series:
+            raise ConfigError(f"No FRED series is configured for {name!r}. Add it to fred.series.")
+    lag = dt.timedelta(days=fred.lag_days)
+    results = []
+    for name in names:
+        if is_fresh(con, name, max_age):
+            results.append(read_load_result(con, name))
+            continue
+        key = os.environ.get(fred.api_key_env)
+        if not key:
+            raise ConfigError(f"The environment variable {fred.api_key_env} is not set.")
+        series = fred.series[name]
+        response = client.get(
+            FRED_URL,
+            source=SOURCE,
+            params={"series_id": series.id, "api_key": key, "file_type": "json"},
+            secret_params=("api_key",),
+            max_age=max_age,
+        )
+        rows, missing = parse_observations(response.content, series.scale, lag)
+        before = count_rows(con, name)
+        if rows:
+            con.executemany(
+                'INSERT OR REPLACE INTO macro (name, series_id, "date", "value", known_at) '
+                "VALUES (?, ?, ?, ?, ?)",
+                [(name, series.id, day, value, known_at) for day, value, known_at in rows],
+            )
+        total = count_rows(con, name)
+        dropped = {"missing": missing} if missing else {}
+        con.execute(
+            'INSERT OR REPLACE INTO loads (source, "key", loaded_at, rows_total, dropped) '
+            "VALUES ('macro', ?, ?, ?, ?)",
+            [name, dt.datetime.now(dt.UTC).replace(tzinfo=None), total, json.dumps(dropped)],
+        )
+        results.append(
+            read_load_result(con, name, skipped=False, rows_added=total - before, dropped=dropped)
+        )
+    return results
+
+
+def read_load_result(
+    con: duckdb.DuckDBPyConnection,
+    name: str,
+    *,
+    skipped: bool = True,
+    rows_added: int = 0,
+    dropped: dict[str, int] | None = None,
+) -> LoadResult:
+    row = con.execute("SELECT count(*), max(known_at) FROM macro WHERE name = ?", [name]).fetchone()
+    total, latest = row if row else (0, None)
+    return LoadResult(
+        source="macro",
+        key=name,
+        skipped=skipped,
+        rows_added=rows_added,
+        rows_total=total,
+        dropped=dropped or {},
+        latest_known_at=latest,
+    )
 
 
 def get_series(
@@ -53,12 +156,26 @@ def get_series(
     end: dt.date | None = None,
     as_of: dt.date | None = None,
 ) -> pd.DataFrame:
-    """Return the points of one series in date order, with one column per `MacroPoint` field.
+    """Return the points of one series in date order, with the columns `date, value, known_at`.
 
     With `as_of`, keep only points whose `known_at` is on or before it.
     Raise `NotLoaded` if none exist.
     """
-    raise NotImplementedError
+    where = ["name = ?"]
+    args: list[object] = [name]
+    for clause, bound in (('"date" >= ?', start), ('"date" <= ?', end), ("known_at <= ?", as_of)):
+        if bound is not None:
+            where.append(clause)
+            args.append(bound)
+    rows = con.execute(
+        'SELECT "date", "value", known_at FROM macro WHERE '
+        + " AND ".join(where)
+        + ' ORDER BY "date"',
+        args,
+    ).fetchall()
+    if not rows:
+        raise NotLoaded("macro", name)
+    return pd.DataFrame(rows, columns=["date", "value", "known_at"])
 
 
 def get_value(
@@ -68,4 +185,5 @@ def get_value(
 
     Raise `NotLoaded` if none exists.
     """
-    raise NotImplementedError
+    row = get_series(con, name, as_of=as_of).iloc[-1]
+    return MacroPoint(name=name, date=row["date"], value=row["value"], known_at=row["known_at"])

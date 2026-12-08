@@ -1,3 +1,4 @@
+import json
 import socket
 from collections.abc import Iterator
 from pathlib import Path
@@ -9,8 +10,19 @@ import pytest
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import Tracer
+from rows import (
+    CIK,
+    OTHER_CIK,
+    TEST_LINES,
+    make_document,
+    make_sec_list,
+    make_submissions,
+    read_fred_series,
+    read_price_frame,
+)
+from web import Web, get_facts_url, get_submissions_url
 
-from thesischeck import llm, store
+from thesischeck import companies, facts, llm, macro, prices, store
 from thesischeck.config import Config, Models
 
 
@@ -95,3 +107,47 @@ def client(cfg: Config) -> Iterator[httpx.Client]:
     client = fetch.connect(cfg, transport=transport)
     yield client
     client.close()
+
+
+@pytest.fixture
+def web() -> Iterator[Web]:
+    web = Web()
+    yield web
+    web.close()
+
+
+@pytest.fixture
+def universe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    path = tmp_path / "universe.csv"
+    path.write_text("ticker,sector\nTEST,Energy\nTESTB,Energy\nOTHER,Energy\n", encoding="utf-8")
+    monkeypatch.setattr(companies, "UNIVERSE_PATH", path)
+    return path
+
+
+@pytest.fixture
+def source(web: Web, universe: Path, config: Config, monkeypatch: pytest.MonkeyPatch) -> Web:
+    """Serve TEST and TESTB on one CIK and OTHER without facts.
+
+    Fake the price download and the FRED key.
+    """
+    web.pages[companies.SEC_TICKERS_URL] = make_sec_list(
+        [("TEST", CIK, "Test Corp"), ("TESTB", CIK, "Test Corp"), ("OTHER", OTHER_CIK, "Other")]
+    )
+    web.pages[get_submissions_url(CIK)] = make_submissions(CIK)
+    web.pages[get_submissions_url(OTHER_CIK)] = make_submissions(OTHER_CIK)
+    web.pages[get_facts_url(CIK)] = json.dumps(make_document(TEST_LINES)).encode()
+    web.pages[macro.FRED_URL] = read_fred_series
+    monkeypatch.setattr(prices, "_download", lambda symbol, start: read_price_frame())
+    monkeypatch.setenv(config.fred.api_key_env, "fake-test-value")
+    return web
+
+
+@pytest.fixture
+def stocked(con: duckdb.DuckDBPyConnection, cfg: Config, source: Web) -> duckdb.DuckDBPyConnection:
+    """Return the store after the companies, facts, prices and macro loads of TEST."""
+    client = source.connect(cfg, con)
+    companies.load_companies(con, client)
+    facts.load(con, client, ["TEST"])
+    prices.load(con, client, ["TEST"])
+    macro.load(con, client, ["us10y"])
+    return con
