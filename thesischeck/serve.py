@@ -7,6 +7,7 @@ import duckdb
 import uvicorn
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from opentelemetry.sdk.trace.export import SpanExporter
 from pydantic import BaseModel
 
@@ -74,6 +75,11 @@ def create_app(config: Config, exporter: SpanExporter | None = None) -> FastAPI:
         allow_methods=["GET", "POST", "PATCH", "DELETE"],
         allow_headers=["*"],
     )
+
+    @app.exception_handler(duckdb.IOException)
+    def report_locked_store(request: Request, error: duckdb.IOException) -> JSONResponse:
+        detail = "The store is in use by another tc process. Stop that process, then try again."
+        return JSONResponse(status_code=503, content={"detail": detail})
 
     @app.get("/health")
     def get_health() -> Health:

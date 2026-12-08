@@ -1,6 +1,7 @@
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
+import duckdb
 import pytest
 from fastapi import APIRouter
 from fastapi.testclient import TestClient
@@ -159,3 +160,18 @@ class TestRouterModules:
         response = TestClient(create_app(config)).get("/slice")
 
         assert response.json() == {"slice": True}
+
+
+class TestLockedStore:
+    def test_returns_503_with_detail_when_store_is_in_use(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ):
+        def refuse(path):
+            raise duckdb.IOException("IO Error: Could not set lock on file")
+
+        monkeypatch.setattr(store, "connect", refuse)
+
+        response = client.get("/runs")
+
+        assert response.status_code == 503
+        assert response.json()["detail"].startswith("The store is in use by another tc process.")

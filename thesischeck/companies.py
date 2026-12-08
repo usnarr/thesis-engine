@@ -2,14 +2,16 @@ import csv
 import datetime as dt
 import json
 import re
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
 import duckdb
+import pandas as pd
 from pydantic import BaseModel
 
-from thesischeck.fetch import Client
+from thesischeck import store
+from thesischeck.fetch import BadBody, Client, NotFound, OfflineMiss, Refused, TooLarge
 
 DDL = """
 CREATE TABLE IF NOT EXISTS companies (
@@ -41,19 +43,27 @@ LoadSource = Literal["facts", "prices", "macro", "companies"]
 
 
 class NotLoaded(LookupError):
-    """The store holds no data for `source` and `key`. The message names the load to run."""
+    """The store holds no data for `source` and `key`, or none known on or before `as_of`.
 
-    def __init__(self, source: str, key: str) -> None:
-        super().__init__(f"no {source} data for {key}: run the {source} load first")
+    Without `as_of`, the message names the load to run.
+    """
+
+    def __init__(self, source: str, key: str, as_of: dt.date | None = None) -> None:
+        if as_of is None:
+            message = f"no {source} data for {key}: run the {source} load first"
+        else:
+            message = f"no {source} data for {key}: nothing known on or before {as_of.isoformat()}"
+        super().__init__(message)
         self.source = source
         self.key = key
+        self.as_of = as_of
 
 
 class UnknownMetric(LookupError):
     """The metric name is not in the tag map."""
 
     def __init__(self, name: str) -> None:
-        super().__init__(f"unknown metric: {name}")
+        super().__init__(f"unknown metric: {name}. Use a metric name from the tag map.")
         self.name = name
 
 
@@ -61,7 +71,10 @@ class UnknownTicker(LookupError):
     """The ticker is not in the stored SEC company list."""
 
     def __init__(self, ticker: str) -> None:
-        super().__init__(f"unknown ticker: {ticker}")
+        super().__init__(
+            f"unknown ticker: {ticker}. Check the symbol, or load the companies again "
+            "if the SEC listed it recently."
+        )
         self.ticker = ticker
 
 
@@ -105,6 +118,17 @@ LEGAL_SUFFIXES = frozenset(
     {"inc", "corp", "corporation", "co", "ltd", "plc", "holdings", "company"}
 )
 COLUMNS = "ticker, cik, name, aliases, sic, sector, fiscal_year_end, in_universe"
+ITEM_ERRORS = (OfflineMiss, NotFound, Refused, TooLarge, BadBody, UnknownTicker)
+"""The errors that fail one item of a load. The load reports the error and goes on."""
+
+
+def clean_ticker(ticker: str) -> str:
+    return ticker.strip().upper()
+
+
+def name_error(error: Exception) -> str:
+    """Return the load warning for `error`: `error:` and the class name in snake case."""
+    return "error:" + re.sub(r"(?<!^)(?=[A-Z])", "_", type(error).__name__).lower()
 
 
 def normalize_name(name: str) -> str:
@@ -123,7 +147,7 @@ def read_sector_etfs(con: duckdb.DuckDBPyConnection) -> dict[str, str]:
 def read_universe() -> dict[str, str]:
     with UNIVERSE_PATH.open(encoding="utf-8", newline="") as handle:
         rows = csv.DictReader(handle)
-        return {row["ticker"].strip().upper(): row["sector"].strip() for row in rows}
+        return {clean_ticker(row["ticker"]): row["sector"].strip() for row in rows}
 
 
 def count_companies(con: duckdb.DuckDBPyConnection) -> int:
@@ -136,6 +160,40 @@ def read_load(con: duckdb.DuckDBPyConnection) -> tuple[datetime, int] | None:
         "SELECT loaded_at, rows_total FROM loads WHERE source = 'companies' AND \"key\" = 'sec'"
     ).fetchone()
     return (row[0], int(row[1])) if row else None
+
+
+def read_stored_universe(con: duckdb.DuckDBPyConnection) -> dict[str, str | None]:
+    return dict(con.execute("SELECT ticker, sector FROM companies WHERE in_universe").fetchall())
+
+
+def universe_in_store(
+    con: duckdb.DuckDBPyConnection, universe: dict[str, str]
+) -> dict[str, str | None]:
+    """Return the part of `universe` that a load would mark, the tickers the store holds."""
+    stored = {row[0] for row in con.execute("SELECT ticker FROM companies").fetchall()}
+    return {ticker: sector for ticker, sector in universe.items() if ticker in stored}
+
+
+def write_sectors(con: duckdb.DuckDBPyConnection, etfs: dict[str, str]) -> None:
+    con.execute("DELETE FROM sectors")
+    if etfs:
+        con.executemany("INSERT INTO sectors (sector, etf) VALUES (?, ?)", list(etfs.items()))
+
+
+def write_load(
+    con: duckdb.DuckDBPyConnection, now: datetime, total: int, dropped: dict[str, int]
+) -> None:
+    con.execute(
+        """
+        INSERT INTO loads (source, "key", loaded_at, rows_total, dropped)
+        VALUES ('companies', 'sec', ?, ?, ?)
+        ON CONFLICT (source, "key") DO UPDATE SET
+            loaded_at = excluded.loaded_at,
+            rows_total = excluded.rows_total,
+            dropped = excluded.dropped
+        """,
+        [now, total, json.dumps(dropped)],
+    )
 
 
 def parse_sec_rows(content: bytes, dropped: dict[str, int]) -> dict[str, tuple[str, str]]:
@@ -169,11 +227,18 @@ def load_companies(
     """Load the universe file and the SEC company list into `companies`.
 
     Store `client.cfg.sectors.etf` with the rows, so reads give the same ETF for the same store.
-    Skip the load when the stored rows are younger than `max_age`.
+    Skip the load when the stored rows are younger than `max_age` and match the universe file.
+    The write is one transaction. A failed load leaves the stored rows as they were.
     """
-    now = datetime.now(UTC).replace(tzinfo=None)
+    now = client.now()
     previous = read_load(con)
-    if max_age is not None and previous is not None and now - previous[0] < max_age:
+    universe = read_universe()
+    if (
+        max_age is not None
+        and previous is not None
+        and now - previous[0] < max_age
+        and read_stored_universe(con) == universe_in_store(con, universe)
+    ):
         return LoadResult(
             source="companies",
             key="sec",
@@ -184,50 +249,43 @@ def load_companies(
         )
 
     dropped: dict[str, int] = {}
-    content = client.get(SEC_TICKERS_URL, source="edgar", max_age=max_age).content
+    cache_age = timedelta(days=1) if max_age is None else max_age
+    content = client.get(
+        SEC_TICKERS_URL, source="edgar", max_age=cache_age, validate=json.loads
+    ).content
     sec = parse_sec_rows(content, dropped)
-    universe = read_universe()
     missing = sum(1 for ticker in universe if ticker not in sec)
     if missing:
         dropped["universe_not_in_sec"] = missing
 
+    frame = pd.DataFrame(
+        [
+            (ticker, cik, name, universe.get(ticker), ticker in universe)
+            for ticker, (cik, name) in sec.items()
+        ],
+        columns=["ticker", "cik", "name", "sector", "in_universe"],
+    ).astype({"sector": "object", "in_universe": "bool"})
     before = count_companies(con)
-    rows = [
-        (ticker, cik, name, universe.get(ticker), ticker in universe)
-        for ticker, (cik, name) in sec.items()
-    ]
-    con.execute("UPDATE companies SET in_universe = false, sector = NULL")
-    if rows:
-        con.executemany(
-            """
-            INSERT INTO companies (ticker, cik, name, aliases, sector, in_universe)
-            VALUES (?, ?, ?, '[]', ?, ?)
-            ON CONFLICT (ticker) DO UPDATE SET
-                cik = excluded.cik,
-                name = excluded.name,
-                sector = excluded.sector,
-                in_universe = excluded.in_universe
-            """,
-            rows,
-        )
-    con.execute("DELETE FROM sectors")
-    if client.cfg.sectors.etf:
-        con.executemany(
-            "INSERT INTO sectors (sector, etf) VALUES (?, ?)",
-            list(client.cfg.sectors.etf.items()),
-        )
-    total = count_companies(con)
-    con.execute(
-        """
-        INSERT INTO loads (source, "key", loaded_at, rows_total, dropped)
-        VALUES ('companies', 'sec', ?, ?, ?)
-        ON CONFLICT (source, "key") DO UPDATE SET
-            loaded_at = excluded.loaded_at,
-            rows_total = excluded.rows_total,
-            dropped = excluded.dropped
-        """,
-        [now, total, json.dumps(dropped)],
-    )
+    with store.transaction(con):
+        con.execute("UPDATE companies SET in_universe = false, sector = NULL")
+        con.register("sec_companies", frame)
+        try:
+            con.execute(
+                """
+                INSERT INTO companies (ticker, cik, name, aliases, sector, in_universe)
+                SELECT ticker, cik, name, '[]', sector, in_universe FROM sec_companies
+                ON CONFLICT (ticker) DO UPDATE SET
+                    cik = excluded.cik,
+                    name = excluded.name,
+                    sector = excluded.sector,
+                    in_universe = excluded.in_universe
+                """
+            )
+        finally:
+            con.unregister("sec_companies")
+        write_sectors(con, client.cfg.sectors.etf)
+        total = count_companies(con)
+        write_load(con, now, total, dropped)
     return LoadResult(
         source="companies",
         key="sec",
@@ -256,7 +314,7 @@ def build_company(row: tuple[Any, ...], etfs: dict[str, str]) -> Company:
 def get_company(con: duckdb.DuckDBPyConnection, ticker: str) -> Company:
     """Return the company for `ticker`. Raise `UnknownTicker` or `NotLoaded`."""
     row = con.execute(
-        f"SELECT {COLUMNS} FROM companies WHERE ticker = ?", [ticker.strip().upper()]
+        f"SELECT {COLUMNS} FROM companies WHERE ticker = ?", [clean_ticker(ticker)]
     ).fetchone()
     if row is None:
         if count_companies(con) == 0:

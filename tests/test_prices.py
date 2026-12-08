@@ -3,6 +3,7 @@ import json
 from typing import Any
 
 import duckdb
+import httpx
 import pandas as pd
 import pytest
 from rows import read_price_frame
@@ -149,7 +150,7 @@ class TestGetPrice:
         assert prices.get_price(loaded, "TEST").date == D(2024, 6, 14)
 
     def test_raises_not_loaded_when_as_of_is_before_first_bar(self, loaded):
-        with pytest.raises(NotLoaded):
+        with pytest.raises(NotLoaded, match="nothing known on or before 2024-06-02"):
             prices.get_price(loaded, "TEST", as_of=D(2024, 6, 2))
 
     def test_raises_not_loaded_when_ticker_has_no_bars(self, con):
@@ -258,16 +259,67 @@ class TestLoad:
             }
         ]
 
-    def test_logs_call_when_download_raises(self, con, monkeypatch, log_client):
+    def test_logs_call_and_returns_error_when_download_raises(self, con, monkeypatch, log_client):
         def fail(symbol: str, start: dt.date) -> pd.DataFrame:
             raise RuntimeError("source down")
 
         monkeypatch.setattr(prices, "_download", fail)
 
-        with pytest.raises(RuntimeError, match="source down"):
-            prices.load(con, log_client, ["TEST"])
+        [result] = prices.load(con, log_client, ["TEST"])
 
+        assert (result.rows_added, result.warnings) == (0, ["error:download_error"])
         assert [row["status"] for row in read_logs(con)] == [0]
+        assert con.execute("SELECT count(*) FROM loads").fetchone() == (0,)
+
+    def test_returns_error_and_loads_next_ticker_when_first_download_fails(
+        self, con, monkeypatch, log_client
+    ):
+        def download(symbol: str, start: dt.date) -> pd.DataFrame:
+            if symbol == "TEST":
+                raise ValueError("no such symbol")
+            return read_price_frame()
+
+        monkeypatch.setattr(prices, "_download", download)
+
+        broken, loaded = prices.load(con, log_client, ["TEST", "OTHER"])
+
+        assert (broken.rows_added, broken.warnings) == (0, ["error:download_error"])
+        assert (loaded.rows_added, loaded.warnings) == (10, [])
+
+    def test_returns_offline_miss_without_download_when_client_is_offline(
+        self, con, source, cfg: Config
+    ):
+        source.frames.append(read_price_frame())
+        offline = fetch.connect(
+            cfg, con, transport=httpx.MockTransport(lambda r: httpx.Response(404))
+        )
+
+        [result] = prices.load(con, offline, ["TEST"])
+
+        assert result.warnings == ["error:offline_miss"]
+        assert source.calls == []
+        assert read_logs(con) == []
+
+    def test_waits_for_rate_limit_when_loading_two_tickers(
+        self, con, source, web: Web, cfg: Config
+    ):
+        source.frames += [read_price_frame(), read_price_frame()]
+        slow = cfg.model_copy(update={"fetch": cfg.fetch.model_copy(update={"rate_per_s": 0.5})})
+
+        prices.load(con, web.connect(slow, con), ["TEST", "OTHER"])
+
+        assert web.t == 2.0
+
+    def test_strips_and_upper_cases_ticker_when_ticker_has_spaces(self, con, source, log_client):
+        source.frames.append(read_price_frame())
+
+        [result] = prices.load(con, log_client, [" test "])
+
+        assert result.key == "TEST"
+        assert source.calls[0][0] == "TEST"
+        assert len(prices.get_prices(con, " test ")) == 10
+        assert prices.get_price(con, " test ").ticker == "TEST"
+        assert len(prices.get_splits(con, " test ")) == 1
 
     def test_warns_and_writes_nothing_when_frame_is_empty(self, con, source, log_client):
         source.frames.append(read_price_frame().iloc[:0])

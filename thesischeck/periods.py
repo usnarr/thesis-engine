@@ -29,10 +29,17 @@ QUARTERS: dict[int, facts.FiscalPeriod] = {1: "Q1", 2: "Q2", 3: "Q3", 4: "Q4"}
 
 
 class Row(BaseModel):
-    """One filed row in the shape of a company-facts unit row. Extra keys are ignored."""
+    """One filed row of a company-facts document. Extra keys are ignored.
 
+    The period functions read only the dates, `form`, `fp`, `fy` and `filed`.
+    """
+
+    tag: str = ""
+    unit: str = ""
     start: dt.date | None = None
     end: dt.date
+    value: float = 0.0
+    accession: str = ""
     form: str
     fp: str | None = None
     fy: int | None = None
@@ -156,8 +163,10 @@ def derive_quarters(values: list[facts.Value], kind: str) -> list[facts.Value]:
     If four quarters miss the fiscal-year value by more than 0.5%, each gets `quarters_do_not_sum`.
     A `per_share` metric derives like a `flow` metric and marks each derived quarter.
     A `stock` or `cover` metric keeps the point values. Its Q4 falls back to the fiscal-year value.
-    An `average` metric fills the Q4 slot with the fiscal-year value.
-    A quarter that cannot be derived is left out. Raise `ValueError` on an unknown kind.
+    An `average` metric without a reported Q4 fills the Q4 slot with the fiscal-year value and
+    marks it `q4_is_fy_average`.
+    A quarter that cannot be derived is left out. Two values for one fiscal period keep the
+    one with the newest `known_at`. Raise `ValueError` on an unknown kind.
     """
     check_kind(kind)
     years: dict[int, dict[facts.FiscalPeriod, facts.Value]] = {}
@@ -166,7 +175,7 @@ def derive_quarters(values: list[facts.Value], kind: str) -> list[facts.Value]:
             continue
         periods = years.setdefault(value.fiscal_year, {})
         held = periods.get(value.fiscal_period)
-        if held is None or known_key(value) >= known_key(held):
+        if held is None or get_known_at(value) >= get_known_at(held):
             periods[value.fiscal_period] = value
 
     quarters: list[facts.Value] = []
@@ -187,7 +196,7 @@ def get_point_quarters(
     for index, quarter in QUARTERS.items():
         value = periods.get(quarter) or (periods.get("FY") if index == 4 else None)
         if value is not None:
-            found.append(as_quarter(value, year, quarter, "point"))
+            found.append(label_quarter(value, year, quarter, "point"))
     return found
 
 
@@ -198,11 +207,11 @@ def get_average_quarters(
     for index, quarter in QUARTERS.items():
         value = periods.get(quarter)
         if value is not None:
-            found.append(as_quarter(value, year, quarter, "Q"))
+            found.append(label_quarter(value, year, quarter, "Q"))
         elif index == 4 and "FY" in periods:
             fiscal = periods["FY"]
             found.append(
-                as_quarter(fiscal, year, quarter, "Q").model_copy(
+                label_quarter(fiscal, year, quarter, "Q").model_copy(
                     update={
                         "formula_id": "q4_fy_average",
                         "warnings": merge([fiscal.warnings, ["q4_is_fy_average"]]),
@@ -220,7 +229,7 @@ def get_sum_quarters(
         reported = periods.get(quarter)
         total = periods.get(YTD_PERIODS[index])
         if reported is not None:
-            quarters[index] = as_quarter(reported, year, quarter, "Q")
+            quarters[index] = label_quarter(reported, year, quarter, "Q")
         elif index > 1 and total is not None:
             before = periods.get(YTD_PERIODS[index - 1])
             parts = [before] if before is not None else [quarters.get(i) for i in range(1, index)]
@@ -286,12 +295,12 @@ def sum_ttm(quarters: list[facts.Value], kind: str) -> facts.Value:
     Then `value` and `known_at` are None, `ids` is empty and a `missing_quarter:<label>` warning
     names the quarter.
     Other kinds return the last quarter as a `point` value with `formula_id` `latest`.
-    Raise `NotLoaded` if `quarters` is empty.
-    Raise `ValueError` on an unknown kind, or if the last value has no fiscal quarter.
+    Raise `ValueError` on an unknown kind, if `quarters` is empty, or if the last value has
+    no fiscal quarter.
     """
     check_kind(kind)
     if not quarters:
-        raise facts.NotLoaded("facts", "quarters")
+        raise ValueError("no quarter to sum: pass at least one quarter")
     last = quarters[-1]
     if last.fiscal_year is None or last.fiscal_period not in ("Q1", "Q2", "Q3", "Q4"):
         raise ValueError(f"last value has no fiscal quarter: {last.fiscal_label}")
@@ -381,7 +390,7 @@ def check_splits(
     return value
 
 
-def as_quarter(
+def label_quarter(
     value: facts.Value, year: int, quarter: facts.FiscalPeriod, period: facts.PeriodKind
 ) -> facts.Value:
     return value.model_copy(
@@ -410,7 +419,7 @@ def merge(lists: Sequence[Sequence[str]]) -> list[str]:
     return list(dict.fromkeys(item for items in lists for item in items))
 
 
-def known_key(value: facts.Value) -> dt.date:
+def get_known_at(value: facts.Value) -> dt.date:
     return value.known_at or dt.date.min
 
 

@@ -4,13 +4,14 @@ from pathlib import Path
 from typing import Any
 
 import duckdb
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from rows import CIK
 from typer.testing import CliRunner, Result
 from web import Web, get_facts_url
 
-from thesischeck import cli, companies, facts, fetch, macro, prices, serve
+from thesischeck import cli, cli_facts, companies, facts, fetch, macro, prices, serve, store
 from thesischeck.api_facts import LoadSourceName
 from thesischeck.companies import LoadResult
 from thesischeck.config import load_config
@@ -56,6 +57,17 @@ def run(runner: CliRunner, config_file: Path, *args: str) -> Result:
     return runner.invoke(
         cli.build_cli(), [*args, "--config", str(config_file)], env=WIDE, catch_exceptions=False
     )
+
+
+def lock_store(monkeypatch: pytest.MonkeyPatch) -> None:
+    def connect(path: Path) -> duckdb.DuckDBPyConnection:
+        raise duckdb.IOException(f'IO Error: Could not set lock on file "{path}"')
+
+    monkeypatch.setattr(store, "connect", connect)
+
+
+def make_api(handler: Any) -> httpx.Client:
+    return httpx.Client(base_url="http://api.test", transport=httpx.MockTransport(handler))
 
 
 def read_revenue(output: str) -> list[float | None]:
@@ -140,6 +152,23 @@ class TestFactsCommand:
 
         assert result.exit_code == 1
         assert "ZZZZ" in result.output
+
+    def test_exits_1_with_one_line_naming_reason_when_load_of_ticker_fails(
+        self, runner: CliRunner, config_file: Path, source: Web
+    ):
+        result = run(runner, config_file, "facts", "OTHER")
+
+        assert result.exit_code == 1
+        assert len(result.output.strip().splitlines()) == 1
+        assert "OTHER" in result.output
+        assert "error:not_found" in result.output
+
+    def test_says_in_help_that_it_loads_when_store_has_no_facts(
+        self, runner: CliRunner, config_file: Path
+    ):
+        result = run(runner, config_file, "facts", "--help")
+
+        assert "Load the facts first when the store has none for the ticker." in result.output
 
     def test_loads_then_prints_when_ticker_has_no_data(
         self, runner: CliRunner, config_file: Path, source: Web
@@ -240,11 +269,32 @@ class TestLoadCommand:
     ):
         monkeypatch.setattr(cli, "get_client", lambda config: pytest.fail("must not call the API"))
         archive = tmp_path / "bulk.zip"
+        archive.write_bytes(b"")
 
         result = run(runner, config_file, "load", "TEST", "--facts", "--bulk", str(archive))
 
         assert result.exit_code == 0, result.output
         assert seen[0][1]["bulk"] == archive
+
+    def test_exits_2_when_bulk_file_does_not_exist(
+        self, runner: CliRunner, config_file: Path, seen: list[tuple[str, Any]], tmp_path: Path
+    ):
+        result = run(runner, config_file, "load", "--facts", "--bulk", str(tmp_path / "none.zip"))
+
+        assert result.exit_code == 2
+        assert seen == []
+
+    def test_exits_1_with_one_line_when_bulk_file_is_not_a_zip(
+        self, runner: CliRunner, config_file: Path, source: Web, tmp_path: Path
+    ):
+        archive = tmp_path / "bulk.zip"
+        archive.write_bytes(b"not a zip")
+
+        result = run(runner, config_file, "load", "TEST", "--facts", "--bulk", str(archive))
+
+        assert result.exit_code == 1
+        assert len(result.output.strip().splitlines()) == 1
+        assert "zip" in result.output
 
     def test_adds_universe_tickers_when_universe_flag_is_set(
         self, runner: CliRunner, config_file: Path, source: Web, seen: list[tuple[str, Any]]
@@ -253,6 +303,54 @@ class TestLoadCommand:
 
         assert seen[0][1]["tickers"] == ["TEST", "OTHER", "TEST", "TESTB"]
         assert companies.SEC_TICKERS_URL in source.list_urls()
+
+    def test_adds_changed_universe_tickers_when_universe_file_changes_on_the_same_day(
+        self,
+        runner: CliRunner,
+        config_file: Path,
+        source: Web,
+        universe: Path,
+        seen: list[tuple[str, Any]],
+    ):
+        run(runner, config_file, "load", "--facts", "--universe")
+        universe.write_text("ticker,sector\nTEST,Energy\n", encoding="utf-8")
+
+        run(runner, config_file, "load", "--facts", "--universe")
+
+        assert [call["tickers"] for _, call in seen] == [["OTHER", "TEST", "TESTB"], ["TEST"]]
+        assert source.list_urls().count(companies.SEC_TICKERS_URL) == 1
+
+    def test_exits_1_after_printing_every_result_when_first_ticker_fails(
+        self, runner: CliRunner, config_file: Path, source: Web
+    ):
+        result = run(runner, config_file, "load", "OTHER", "TEST", "--facts")
+
+        lines = result.output.strip().splitlines()
+        assert result.exit_code == 1
+        assert [line.split()[:2] for line in lines] == [["facts", "OTHER"], ["facts", "TEST"]]
+        assert "warnings error:not_found" in lines[0]
+        assert "error:" not in lines[1]
+
+    def test_exits_1_when_api_returns_an_error_result(
+        self, runner: CliRunner, config_file: Path, source: Web, monkeypatch: pytest.MonkeyPatch
+    ):
+        api = TestClient(serve.create_app(load_config(config_file)))
+        monkeypatch.setattr(cli, "get_client", lambda config: api)
+
+        result = run(runner, config_file, "load", "OTHER", "TEST", "--facts")
+
+        assert result.exit_code == 1
+        assert len(result.output.strip().splitlines()) == 2
+
+    def test_exits_1_with_one_line_when_store_is_in_use(
+        self, runner: CliRunner, config_file: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        lock_store(monkeypatch)
+
+        result = run(runner, config_file, "load", "TEST", "--facts")
+
+        assert result.exit_code == 1
+        assert result.output.strip() == "the store is in use by another tc process"
 
     def test_loads_through_api_when_server_runs(
         self, runner: CliRunner, config_file: Path, source: Web, monkeypatch: pytest.MonkeyPatch
@@ -273,6 +371,7 @@ class TestLoadCommand:
 
         assert result.exit_code == 1
         assert len(result.output.strip().splitlines()) == 1
+        assert "warnings error:not_found" in result.output
 
     def test_exits_1_naming_variable_when_fred_key_is_unset(
         self, runner: CliRunner, config_file: Path, source: Web, monkeypatch: pytest.MonkeyPatch
@@ -284,6 +383,52 @@ class TestLoadCommand:
 
         assert result.exit_code == 1
         assert name in result.output
+
+
+class TestLoadThroughApi:
+    def test_raises_json_detail_when_body_is_json(self):
+        api = make_api(lambda request: httpx.Response(500, json={"detail": "config is wrong"}))
+
+        with pytest.raises(cli_facts.LoadFailed, match=r"^config is wrong$"):
+            cli_facts.load_through_api(api, ["TEST"], ["facts"], None)
+
+    def test_raises_reason_phrase_when_body_is_not_json(self):
+        api = make_api(lambda request: httpx.Response(502, text="<html>Bad Gateway</html>"))
+
+        with pytest.raises(cli_facts.LoadFailed, match=r"^Bad Gateway$"):
+            cli_facts.load_through_api(api, ["TEST"], ["facts"], None)
+
+    def test_names_error_type_when_transport_error_has_no_message(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.RemoteProtocolError("")
+
+        with pytest.raises(cli_facts.LoadFailed, match="RemoteProtocolError"):
+            cli_facts.load_through_api(make_api(handler), ["TEST"], ["facts"], None)
+
+    def test_posts_without_read_timeout_when_loading(self):
+        timeouts: list[dict[str, float | None]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            timeouts.append(request.extensions["timeout"])
+            return httpx.Response(200, json={"items": []})
+
+        cli_facts.load_through_api(make_api(handler), ["TEST"], ["facts"], None)
+
+        assert timeouts[0]["read"] is None
+
+
+@pytest.mark.parametrize(
+    "args", [("facts", "TEST"), ("prices", "TEST"), ("macro", "us10y"), ("coverage", "TEST")]
+)
+def test_read_command_exits_1_with_one_line_when_store_is_in_use(
+    runner: CliRunner, config_file: Path, monkeypatch: pytest.MonkeyPatch, args: tuple[str, ...]
+):
+    lock_store(monkeypatch)
+
+    result = run(runner, config_file, *args)
+
+    assert result.exit_code == 1
+    assert result.output.strip() == "the store is in use by another tc process"
 
 
 class TestPricesCommand:
@@ -317,6 +462,22 @@ class TestMacroCommand:
         assert "2024-06-06" in result.output
         assert "0.0441" in result.output
 
+    def test_exits_1_with_message_when_name_looks_like_markup(
+        self, runner: CliRunner, config_file: Path
+    ):
+        result = run(runner, config_file, "macro", "[/red]")
+
+        assert result.exit_code == 1
+        assert "[/red]" in result.output
+
+    def test_exits_2_with_message_when_config_path_looks_like_markup(
+        self, runner: CliRunner, tmp_path: Path
+    ):
+        result = run(runner, tmp_path / "[bold].toml", "macro", "us10y")
+
+        assert result.exit_code == 2
+        assert "[bold].toml" in result.output
+
 
 class TestCoverageCommand:
     def test_prints_rows_when_coverage_exists(
@@ -335,6 +496,29 @@ class TestCoverageCommand:
 
         assert result.exit_code == 0
         assert "ZZZZ" in result.output
+
+    def test_covers_changed_universe_when_universe_file_changes_on_the_same_day(
+        self,
+        runner: CliRunner,
+        config_file: Path,
+        stocked: duckdb.DuckDBPyConnection,
+        universe: Path,
+    ):
+        universe.write_text("ticker,sector\nTEST,Energy\n", encoding="utf-8")
+
+        result = run(runner, config_file, "coverage")
+
+        tickers = {line.split()[1] for line in result.output.splitlines() if " revenue " in line}
+        assert result.exit_code == 0, result.output
+        assert tickers == {"TEST"}
+
+    def test_exits_0_with_message_when_universe_cannot_be_loaded(
+        self, runner: CliRunner, config_file: Path
+    ):
+        result = run(runner, config_file, "coverage")
+
+        assert result.exit_code == 0
+        assert companies.SEC_TICKERS_URL in result.output
 
 
 class TestOpenapiCommand:

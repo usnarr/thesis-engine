@@ -10,11 +10,10 @@ from web import Web, get_facts_url, get_submissions_url
 from thesischeck import companies, edgar, store
 from thesischeck.companies import SEC_TICKERS_URL, UnknownTicker
 from thesischeck.config import Config
-from thesischeck.fetch import Client, NotFound
+from thesischeck.fetch import BadBody, Client, NotFound
 
 FIXTURES = Path(__file__).parent / "fixtures" / "edgar"
 FACTS_URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK0001045810.json"
-COLUMNS = "ticker, cik, name, aliases, sic, sector, fiscal_year_end, in_universe"
 
 
 @pytest.fixture
@@ -72,7 +71,7 @@ def test_get_cik_writes_rows_of_load_companies_when_ticker_misses(
     other = store.connect(config.store_path.with_name("other.duckdb"))
     companies.load_companies(other, sec)
 
-    query = f"SELECT {COLUMNS} FROM companies ORDER BY ticker"
+    query = f"SELECT {companies.COLUMNS} FROM companies ORDER BY ticker"
     rows = con.execute(query).fetchall()
     assert rows == other.execute(query).fetchall()
     assert ("MSFT", True) in [(row[0], row[7]) for row in rows]
@@ -121,6 +120,19 @@ def test_get_company_facts_raises_not_found_when_server_answers_404(sec: Client)
         edgar.get_company_facts(sec, "0000000001")
 
 
+@pytest.mark.parametrize("body", [b"<html>busy</html>", b"[1, 2]"])
+def test_get_company_facts_raises_bad_body_and_fetches_again_when_body_is_not_an_object(
+    sec: Client, web: Web, body: bytes
+) -> None:
+    web.pages[FACTS_URL] = body
+
+    for _ in range(2):
+        with pytest.raises(BadBody, match="does not parse"):
+            edgar.get_company_facts(sec, "0001045810")
+
+    assert web.list_urls() == [FACTS_URL, FACTS_URL]
+
+
 def test_get_submissions_requests_submissions_url_when_cik_given(sec: Client, web: Web) -> None:
     url = get_submissions_url("0001045810")
     web.pages[url] = json.dumps({"sic": "3674"}).encode()
@@ -150,3 +162,13 @@ def test_read_bulk_skips_cik_when_not_in_archive(bulk: Path) -> None:
     pairs = list(edgar.read_bulk(bulk, ["0001045810", "0000000001"]))
 
     assert [cik for cik, _ in pairs] == ["0001045810"]
+
+
+def test_read_bulk_raises_bad_body_naming_the_member_when_member_is_not_json(
+    bulk: Path,
+) -> None:
+    with zipfile.ZipFile(bulk, "a") as archive:
+        archive.writestr("CIK0000000002.json", "not json")
+
+    with pytest.raises(BadBody, match=r"CIK0000000002\.json.*Download the bulk archive again"):
+        list(edgar.read_bulk(bulk, ["0000000002"]))

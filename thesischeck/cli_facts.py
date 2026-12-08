@@ -1,7 +1,11 @@
 import datetime as dt
+import zipfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Annotated, get_args
 
+import duckdb
 import httpx
 import typer
 from rich.console import Console
@@ -24,7 +28,10 @@ LOAD_ERRORS = (
     fetch.NotFound,
     fetch.Refused,
     fetch.TooLarge,
+    fetch.BadBody,
+    zipfile.BadZipFile,
 )
+STORE_IN_USE = "the store is in use by another tc process"
 TABLE_TITLES = (
     ("income", "Income statement"),
     ("cash_flow", "Cash flow statement"),
@@ -32,23 +39,46 @@ TABLE_TITLES = (
 )
 TAIL_ROWS = 10
 MILLION = 1_000_000.0
+UNIVERSE_MAX_AGE = dt.timedelta(days=1)
 
 
 class LoadFailed(Exception):
     """A load failed. The message is one line for the user."""
 
 
+def print_error(message: str) -> None:
+    # A ticker, a series name or a path may hold text such as "[/red]", so markup stays off.
+    Console(stderr=True).print(message, style="red", markup=False, highlight=False)
+
+
 def read_config(path: Path | None) -> Config:
     try:
         return load_config(path)
     except ConfigError as error:
-        Console().print(f"[red]{error}[/red]")
+        print_error(str(error))
         raise typer.Exit(code=2) from error
 
 
 def fail(message: str, code: int = 1) -> typer.Exit:
-    Console(stderr=True).print(f"[red]{message}[/red]", markup=True, highlight=False)
+    print_error(message)
     return typer.Exit(code=code)
+
+
+@contextmanager
+def open_store(config: Config) -> Iterator[duckdb.DuckDBPyConnection]:
+    """Yield a connection to the store file. Raise `typer.Exit` if another process holds it."""
+    try:
+        con = store.connect(config.store_path)
+    except duckdb.IOException as error:
+        raise fail(STORE_IN_USE) from error
+    try:
+        yield con
+    finally:
+        con.close()
+
+
+def list_errors(results: list[LoadResult]) -> list[str]:
+    return [w for result in results for w in result.warnings if w.startswith("error:")]
 
 
 def parse_day(text: str | None, option: str) -> dt.date | None:
@@ -72,35 +102,49 @@ def load_through(
 ) -> list[LoadResult]:
     """Load through the API when `tc serve` runs, else write the store file.
 
-    A `bulk` load always writes the store file. Raise `LoadFailed` with a one-line message.
+    A `bulk` load always writes the store file. A ticker or series that fails is a result
+    with an `error:` warning. Raise `LoadFailed` with a one-line message when the whole load fails.
+    Raise `typer.Exit` if another process holds the store file.
     """
     api = None if bulk is not None else cli.get_client(config)
     if api is not None:
         return load_through_api(api, tickers, sources, max_age_days)
     max_age = None if max_age_days is None else dt.timedelta(days=max_age_days)
-    con = store.connect(config.store_path)
-    try:
-        with fetch.connect(config, con) as client:
-            return api_facts.load_sources(con, client, tickers, sources, bulk=bulk, max_age=max_age)
-    except LOAD_ERRORS as error:
-        raise LoadFailed(str(error)) from error
-    finally:
-        con.close()
+    with open_store(config) as con:
+        try:
+            with fetch.connect(config, con) as client:
+                return api_facts.load_sources(
+                    con, client, tickers, sources, bulk=bulk, max_age=max_age
+                )
+        except LOAD_ERRORS as error:
+            raise LoadFailed(str(error)) from error
 
 
 def load_through_api(
     api: httpx.Client, tickers: list[str], sources: list[LoadSourceName], max_age_days: int | None
 ) -> list[LoadResult]:
+    """POST the load to `tc serve` and close `api`. Raise `LoadFailed` with a one-line message."""
     body = {"tickers": tickers, "sources": sources, "max_age_days": max_age_days}
+    # A load of the universe runs for many minutes, so the read has no timeout.
+    limit = cli.CLIENT_TIMEOUT_S
     try:
-        response = api.post("/load", json=body)
+        response = api.post("/load", json=body, timeout=(limit, None, limit, limit))
         if response.is_error:
-            raise LoadFailed(str(response.json().get("detail", response.reason_phrase)))
+            raise LoadFailed(read_detail(response))
         return api_facts.LoadPage.model_validate(response.json()).items
     except httpx.HTTPError as error:
-        raise LoadFailed(f"The API call failed: {error}") from error
+        raise LoadFailed(f"The API call failed: {str(error) or type(error).__name__}") from error
     finally:
         api.close()
+
+
+def read_detail(response: httpx.Response) -> str:
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    detail = body.get("detail") if isinstance(body, dict) else None
+    return str(detail) if detail else response.reason_phrase
 
 
 def format_load(result: LoadResult) -> str:
@@ -121,11 +165,8 @@ def format_load(result: LoadResult) -> str:
 def read_statements(
     config: Config, ticker: str, freq: Freq, n: int, as_of: dt.date | None
 ) -> Statements:
-    con = store.connect(config.store_path)
-    try:
+    with open_store(config) as con:
         return facts.get_statements(con, ticker, freq=freq, as_of=as_of, n=n)
-    finally:
-        con.close()
 
 
 def format_cell(cell: Value, unit: str) -> str:
@@ -158,7 +199,10 @@ def load_command(
     prices_flag: Annotated[bool, typer.Option("--prices", help="Load daily prices.")] = False,
     macro_flag: Annotated[bool, typer.Option("--macro", help="Load macro series.")] = False,
     bulk: Annotated[
-        Path | None, typer.Option("--bulk", help="SEC company-facts archive to read.")
+        Path | None,
+        typer.Option(
+            "--bulk", exists=True, dir_okay=False, help="SEC company-facts archive to read."
+        ),
     ] = None,
     universe: Annotated[
         bool, typer.Option("--universe", help="Add every universe ticker.")
@@ -168,7 +212,10 @@ def load_command(
     ] = None,
     config_path: cli.ConfigOption = None,
 ) -> None:
-    """Load facts, prices and macro series. No source flag loads all three."""
+    """Load facts, prices and macro series. No source flag loads all three.
+
+    Print one line per ticker or series. Exit 1 if any line has an `error:` warning.
+    """
     config = read_config(config_path)
     chosen: list[LoadSourceName] = [
         source
@@ -178,29 +225,30 @@ def load_command(
         if flag
     ] or list(get_args(LoadSourceName))
     names = list(tickers or [])
-    if universe:
-        names += read_universe(config)
     try:
+        if universe:
+            names += load_universe(config)
         results = load_through(config, names, chosen, bulk=bulk, max_age_days=max_age_days)
     except LoadFailed as error:
         raise fail(str(error)) from error
     for result in results:
         typer.echo(format_load(result))
+    if list_errors(results):
+        raise typer.Exit(code=1)
 
 
-def read_universe(config: Config) -> list[str]:
-    con = store.connect(config.store_path)
-    try:
+def load_universe(config: Config) -> list[str]:
+    """Load the companies if the universe file or the SEC list changed, then return the universe.
+
+    Raise `LoadFailed` with a one-line message. Raise `typer.Exit` if the store file is in use.
+    """
+    with open_store(config) as con:
         try:
-            return facts.get_universe(con)
-        except NotLoaded:
             with fetch.connect(config, con) as client:
-                facts.load_companies(con, client)
+                facts.load_companies(con, client, max_age=UNIVERSE_MAX_AGE)
             return facts.get_universe(con)
-    except LOAD_ERRORS as error:
-        raise fail(str(error)) from error
-    finally:
-        con.close()
+        except LOAD_ERRORS as error:
+            raise LoadFailed(str(error)) from error
 
 
 @app.command("facts")
@@ -215,7 +263,10 @@ def facts_command(
     as_json: Annotated[bool, typer.Option("--json", help="Print the Statements JSON.")] = False,
     config_path: cli.ConfigOption = None,
 ) -> None:
-    """Print the income statement, the cash flow statement and the balance sheet."""
+    """Print the income statement, the cash flow statement and the balance sheet.
+
+    Load the facts first when the store has none for the ticker.
+    """
     if annual and ttm:
         raise typer.BadParameter("Use --annual or --ttm, not both.")
     freq: Freq = "annual" if annual else "ttm" if ttm else "quarter"
@@ -225,7 +276,9 @@ def facts_command(
         try:
             statements = read_statements(config, ticker, freq, n, day)
         except NotLoaded:
-            load_through(config, [ticker], ["facts"])
+            errors = list_errors(load_through(config, [ticker], ["facts"]))
+            if errors:
+                raise LoadFailed(f"the facts load gave {', '.join(errors)}") from None
             statements = read_statements(config, ticker, freq, n, day)
     except UnknownTicker as error:
         raise fail(str(error)) from error
@@ -251,14 +304,12 @@ def prices_command(
     """Print the last daily bars and the splits."""
     first, last = parse_day(start, "--start"), parse_day(end, "--end")
     config = read_config(config_path)
-    con = store.connect(config.store_path)
-    try:
-        frame = prices.get_prices(con, ticker, start=first, end=last)
-        splits = prices.get_splits(con, ticker)
-    except LOAD_ERRORS as error:
-        raise fail(str(error)) from error
-    finally:
-        con.close()
+    with open_store(config) as con:
+        try:
+            frame = prices.get_prices(con, ticker, start=first, end=last)
+            splits = prices.get_splits(con, ticker)
+        except LOAD_ERRORS as error:
+            raise fail(str(error)) from error
     bars = Table(title=f"Last bars  {ticker}")
     columns = list(frame.columns)
     for column in columns:
@@ -282,13 +333,11 @@ def macro_command(
 ) -> None:
     """Print the last values of a macro series."""
     config = read_config(config_path)
-    con = store.connect(config.store_path)
-    try:
-        frame = macro.get_series(con, name)
-    except LOAD_ERRORS as error:
-        raise fail(str(error)) from error
-    finally:
-        con.close()
+    with open_store(config) as con:
+        try:
+            frame = macro.get_series(con, name)
+        except LOAD_ERRORS as error:
+            raise fail(str(error)) from error
     table = Table(title=f"Last values  {name}")
     for column in frame.columns:
         table.add_column(column, justify="left" if column != "value" else "right")
@@ -302,16 +351,19 @@ def coverage_command(
     tickers: Annotated[list[str] | None, typer.Argument(help="Tickers. Default: universe.")] = None,
     config_path: cli.ConfigOption = None,
 ) -> None:
-    """Print the coverage report. The exit code is 0 in every case."""
+    """Print the coverage report.
+
+    Without tickers, load the companies first if the universe file or the SEC list changed.
+    If a ticker or the universe cannot be loaded, print the message and exit 0.
+    """
     config = read_config(config_path)
-    con = store.connect(config.store_path)
     try:
-        rows = facts.get_coverage(con, tickers or None)
-    except LOAD_ERRORS as error:
-        Console().print(str(error))
+        names = tickers or load_universe(config)
+        with open_store(config) as con:
+            rows = facts.get_coverage(con, names)
+    except (LoadFailed, *LOAD_ERRORS) as error:
+        print_error(str(error))
         return
-    finally:
-        con.close()
     table = Table(title="Coverage")
     for column in ("Ticker", "Metric", "Periods", "First", "Last", "Tag", "Rank", "Status"):
         table.add_column(column)

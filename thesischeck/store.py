@@ -1,4 +1,6 @@
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from types import ModuleType
@@ -142,6 +144,21 @@ def connect(path: Path) -> duckdb.DuckDBPyConnection:
     for ddl in (DDL, *(module.DDL for module in list_table_modules())):
         con.execute(ddl)
     return con
+
+
+@contextmanager
+def transaction(con: duckdb.DuckDBPyConnection) -> Iterator[None]:
+    """Commit the writes of the block, or roll all of them back if the block raises.
+
+    DuckDB has no nested transactions, so the caller must not hold one already.
+    """
+    con.begin()
+    try:
+        yield
+    except BaseException:
+        con.rollback()
+        raise
+    con.commit()
 
 
 def naive_utc(value: datetime | None) -> datetime | None:

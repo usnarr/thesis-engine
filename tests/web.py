@@ -13,7 +13,7 @@ START = dt.datetime(2026, 1, 5, 12, 0, tzinfo=dt.UTC)
 USER_AGENT = "thesischeck tests test@example.com"
 DAY_SECONDS = 86_400.0
 
-Page = bytes | Callable[[httpx.Request], bytes]
+Page = bytes | Callable[[httpx.Request], bytes | httpx.Response]
 
 
 def get_facts_url(cik: str) -> str:
@@ -27,13 +27,12 @@ def get_submissions_url(cik: str) -> str:
 class Web:
     """Answer 200 with the page for a URL without its query, else 404. Record every request.
 
-    A page is the body, or a function that returns the body for the request.
+    A page is the body, or a function that returns the body or the response for the request.
     """
 
     def __init__(self) -> None:
         self.pages: dict[str, Page] = {}
         self.requests: list[httpx.Request] = []
-        self.sleeps: list[float] = []
         self.t = 0.0
         self.clients: list[fetch.Client] = []
 
@@ -41,7 +40,6 @@ class Web:
         return self.t
 
     def sleep(self, seconds: float) -> None:
-        self.sleeps.append(seconds)
         self.t += seconds
 
     def now(self) -> dt.datetime:
@@ -59,7 +57,8 @@ class Web:
         page = self.pages.get(f"{url.scheme}://{url.host}{url.path}")
         if page is None:
             return httpx.Response(404)
-        return httpx.Response(200, content=page if isinstance(page, bytes) else page(request))
+        answer = page if isinstance(page, bytes) else page(request)
+        return answer if isinstance(answer, httpx.Response) else httpx.Response(200, content=answer)
 
     def list_urls(self) -> list[str]:
         return [f"{r.url.scheme}://{r.url.host}{r.url.path}" for r in self.requests]

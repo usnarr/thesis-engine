@@ -1,6 +1,8 @@
+import contextlib
 import datetime as dt
 import hashlib
 import json
+import zipfile
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -9,6 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 import duckdb
+import pandas as pd
 from pydantic import BaseModel, computed_field
 
 from thesischeck import companies, edgar, periods, store
@@ -129,24 +132,22 @@ class Statements(BaseModel):
     other: list[Line]
 
 
-FACT_COLUMNS = 14
-INSERT_CHUNK = 500
-
-
-@dataclass(frozen=True, slots=True)
-class RawRow:
-    """One row of a company-facts document, before mapping and dedupe."""
-
-    tag: str
-    unit: str
-    start: dt.date | None
-    end: dt.date
-    value: float
-    accession: str
-    fy: int | None
-    fp: str | None
-    form: str
-    filed: dt.date
+FACT_COLUMNS = [
+    "fact_id",
+    "cik",
+    "metric",
+    "tag",
+    "entry_rank",
+    "value",
+    "unit",
+    "period_start",
+    "period_end",
+    "fiscal_year",
+    "fiscal_period",
+    "form",
+    "known_at",
+    "accession",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,6 +182,7 @@ class View:
     by_id: dict[str, Fact]
     accession_ends: dict[str, dt.date]
     splits: list[dt.date]
+    entries: "dict[str, MetricEntry]"
 
 
 def load(
@@ -195,15 +197,43 @@ def load(
 
     Read the company-facts documents from the `bulk` archive when it is set.
     Skip a ticker whose stored facts are younger than `max_age`.
+    A ticker that fails with a `companies.ITEM_ERRORS` error gets the warning `error:<reason>`
+    and adds no rows. The load goes on with the next ticker.
+    Raise `zipfile.BadZipFile` or `OSError` if the bulk archive cannot be opened.
     """
     from thesischeck import tagmap
 
     entries = tagmap.load_map()
     forms = client.cfg.edgar.forms
-    return [
-        load_ticker(con, client, ticker.upper(), entries, forms, bulk=bulk, max_age=max_age)
-        for ticker in tickers
-    ]
+    results: list[LoadResult] = []
+    with contextlib.ExitStack() as stack:
+        archive = None if bulk is None else stack.enter_context(zipfile.ZipFile(bulk))
+        for ticker in map(companies.clean_ticker, tickers):
+            try:
+                result = load_ticker(
+                    con, client, ticker, entries, forms, archive=archive, max_age=max_age
+                )
+            except companies.ITEM_ERRORS as error:
+                result = make_failed(con, ticker, error)
+            results.append(result)
+    return results
+
+
+def make_failed(con: duckdb.DuckDBPyConnection, ticker: str, error: Exception) -> LoadResult:
+    try:
+        total, latest = count_facts(con, companies.get_company(con, ticker).cik)
+    except (UnknownTicker, NotLoaded):
+        total, latest = 0, None
+    return LoadResult(
+        source="facts",
+        key=ticker,
+        skipped=False,
+        rows_added=0,
+        rows_total=total,
+        dropped={},
+        latest_known_at=latest,
+        warnings=[companies.name_error(error)],
+    )
 
 
 def list_metrics() -> list[MetricDef]:
@@ -226,14 +256,14 @@ def get_facts(
     """Return the stored facts, ordered by period end.
 
     Return only facts with `known_at <= as_of` when `as_of` is set.
-    Return every vintage of a period when `vintages` is set, else the latest one.
+    With `vintages`, return every vintage of every tag. Else return one fact per metric and
+    period: the tag with the best tag-map rank, then its newest vintage.
     Raise `UnknownTicker`, `UnknownMetric` or `NotLoaded`.
     """
     from thesischeck import tagmap
 
-    names = (
-        None if metrics is None else {e.name for e in select_entries(tagmap.load_map(), metrics)}
-    )
+    entries = tagmap.load_map()
+    names = None if metrics is None else {e.name for e in select_entries(entries, metrics)}
     rows = read_facts(con, companies.get_company(con, ticker), as_of)
     chosen = [
         fact
@@ -242,7 +272,7 @@ def get_facts(
         and (start is None or fact.period_end >= start)
         and (end is None or fact.period_end <= end)
     ]
-    return sorted(chosen if vintages else keep_newest(chosen), key=order_fact)
+    return sorted(chosen if vintages else pick_best(chosen, entries), key=order_fact)
 
 
 def get_fact(con: duckdb.DuckDBPyConnection, fact_id: str) -> Fact | None:
@@ -260,8 +290,10 @@ def get_fact(con: duckdb.DuckDBPyConnection, fact_id: str) -> Fact | None:
 
 
 def as_of(facts: list[Fact], day: dt.date) -> list[Fact]:
-    """Return the facts with `known_at <= day`, keeping the latest vintage of each period."""
-    return keep_newest([fact for fact in facts if fact.known_at <= day])
+    """Return the facts with `known_at <= day`, one per metric and period, like `get_facts`."""
+    from thesischeck import tagmap
+
+    return pick_best([fact for fact in facts if fact.known_at <= day], tagmap.load_map())
 
 
 def get_quarters(
@@ -326,7 +358,7 @@ def ttm(
     view = read_view(con, companies.get_company(con, ticker), as_of, entries)
     quarters = make_quarters(view, entry, resolve_metric(view, entry))
     if not quarters:
-        raise NotLoaded("facts", view.ticker)
+        raise NotLoaded("facts", view.ticker, as_of)
     return sum_quarters(view, quarters[-4:], entry.kind)
 
 
@@ -371,7 +403,11 @@ def get_coverage(
     from thesischeck import tagmap
 
     entries = tagmap.load_map()
-    names = companies.get_universe(con) if tickers is None else [t.upper() for t in tickers]
+    names = (
+        companies.get_universe(con)
+        if tickers is None
+        else [companies.clean_ticker(t) for t in tickers]
+    )
     result: list[Coverage] = []
     for ticker in names:
         company = companies.get_company(con, ticker)
@@ -383,10 +419,6 @@ def get_coverage(
     return result
 
 
-def now_utc() -> dt.datetime:
-    return dt.datetime.now(dt.UTC).replace(tzinfo=None)
-
-
 def load_ticker(
     con: duckdb.DuckDBPyConnection,
     client: Client,
@@ -394,10 +426,10 @@ def load_ticker(
     entries: "dict[str, MetricEntry]",
     forms: Sequence[str],
     *,
-    bulk: Path | None,
+    archive: zipfile.ZipFile | None,
     max_age: timedelta | None,
 ) -> LoadResult:
-    if max_age is not None and is_fresh(con, ticker, max_age):
+    if max_age is not None and is_fresh(con, client, ticker, max_age):
         total, latest = count_facts(con, companies.get_company(con, ticker).cik)
         return LoadResult(
             source="facts",
@@ -409,9 +441,11 @@ def load_ticker(
             latest_known_at=latest,
         )
     cache_age = timedelta(days=1) if max_age is None else max_age
+    # Fetch before the transaction. get_cik can run load_companies, which opens its own
+    # transaction, and DuckDB does not nest transactions.
     cik = edgar.get_cik(con, client, ticker)
-    update_company(con, cik, edgar.get_submissions(client, cik, max_age=cache_age))
-    document = read_document(client, cik, bulk, cache_age)
+    submissions = edgar.get_submissions(client, cik, max_age=cache_age)
+    document = read_document(client, cik, archive, cache_age)
     rows, malformed = read_rows(document)
     before, _ = count_facts(con, cik)
     warnings: list[str] = []
@@ -422,9 +456,11 @@ def load_ticker(
         warnings.append("unsupported:no_us_gaap")
     if malformed:
         dropped["malformed"] += malformed
-    insert_facts(con, records)
-    total, latest = count_facts(con, cik)
-    write_load(con, ticker, total, dict(dropped))
+    with store.transaction(con):
+        update_company(con, cik, submissions)
+        insert_facts(con, records)
+        total, latest = count_facts(con, cik)
+        write_load(con, client, ticker, total, dict(dropped))
     return LoadResult(
         source="facts",
         key=ticker,
@@ -437,11 +473,13 @@ def load_ticker(
     )
 
 
-def is_fresh(con: duckdb.DuckDBPyConnection, key: str, max_age: timedelta) -> bool:
+def is_fresh(
+    con: duckdb.DuckDBPyConnection, client: Client, ticker: str, max_age: timedelta
+) -> bool:
     row = con.execute(
-        "SELECT loaded_at FROM loads WHERE source = 'facts' AND \"key\" = ?", [key]
+        "SELECT loaded_at FROM loads WHERE source = 'facts' AND \"key\" = ?", [ticker]
     ).fetchone()
-    return row is not None and now_utc() - row[0] < max_age
+    return row is not None and client.now() - row[0] < max_age
 
 
 def count_facts(con: duckdb.DuckDBPyConnection, cik: str) -> tuple[int, dt.date | None]:
@@ -450,13 +488,17 @@ def count_facts(con: duckdb.DuckDBPyConnection, cik: str) -> tuple[int, dt.date 
 
 
 def write_load(
-    con: duckdb.DuckDBPyConnection, key: str, total: int, dropped: dict[str, int]
+    con: duckdb.DuckDBPyConnection,
+    client: Client,
+    ticker: str,
+    total: int,
+    dropped: dict[str, int],
 ) -> None:
     con.execute(
         "INSERT INTO loads VALUES ('facts', ?, ?, ?, ?) ON CONFLICT (source, \"key\") "
         "DO UPDATE SET loaded_at = excluded.loaded_at, rows_total = excluded.rows_total, "
         "dropped = excluded.dropped",
-        [key, now_utc(), total, json.dumps(dropped)],
+        [ticker, client.now(), total, json.dumps(dropped)],
     )
 
 
@@ -482,19 +524,19 @@ def update_company(con: duckdb.DuckDBPyConnection, cik: str, submissions: dict[s
 
 
 def read_document(
-    client: Client, cik: str, bulk: Path | None, cache_age: timedelta
+    client: Client, cik: str, archive: zipfile.ZipFile | None, cache_age: timedelta
 ) -> dict[str, Any]:
     """Return the company-facts document from the bulk archive, else from the API."""
-    if bulk is not None:
-        for found, document in edgar.read_bulk(bulk, [cik]):
-            if found == cik:
-                return document
+    if archive is not None:
+        document = edgar.read_member(archive, cik)
+        if document is not None:
+            return document
     return edgar.get_company_facts(client, cik, max_age=cache_age)
 
 
-def read_rows(document: dict[str, Any]) -> tuple[list[RawRow], int]:
+def read_rows(document: dict[str, Any]) -> "tuple[list[periods.Row], int]":
     """Return the rows of every taxonomy and the count of rows that do not parse."""
-    rows: list[RawRow] = []
+    rows: list[periods.Row] = []
     malformed = 0
     for taxonomy, concepts in (document.get("facts") or {}).items():
         for concept, body in concepts.items():
@@ -508,9 +550,9 @@ def read_rows(document: dict[str, Any]) -> tuple[list[RawRow], int]:
     return rows, malformed
 
 
-def parse_row(tag: str, unit: str, item: dict[str, Any]) -> RawRow | None:
+def parse_row(tag: str, unit: str, item: dict[str, Any]) -> "periods.Row | None":
     try:
-        return RawRow(
+        return periods.Row(
             tag=tag,
             unit=unit,
             start=dt.date.fromisoformat(item["start"]) if item.get("start") else None,
@@ -540,12 +582,12 @@ def index_tags(entries: "dict[str, MetricEntry]") -> dict[str, tuple[str, int]]:
 
 
 def build_records(
-    cik: str, rows: list[RawRow], entries: "dict[str, MetricEntry]", forms: Sequence[str]
+    cik: str, rows: "list[periods.Row]", entries: "dict[str, MetricEntry]", forms: Sequence[str]
 ) -> tuple[list[tuple[Any, ...]], Counter[str]]:
     """Filter, dedupe and label the rows. Return the table rows and the drop counts."""
     index = index_tags(entries)
     dropped: Counter[str] = Counter()
-    mapped: list[RawRow] = []
+    mapped: list[periods.Row] = []
     for row in rows:
         target = index.get(row.tag)
         if target is None:
@@ -556,9 +598,9 @@ def build_records(
             dropped["unit"] += 1
         else:
             mapped.append(row)
-    windows = periods.find_windows([to_period_row(row) for row in rows])
-    labeled: list[tuple[RawRow, int, FiscalPeriod | None]] = []
-    covers: list[RawRow] = []
+    windows = periods.find_windows(rows)
+    labeled: list[tuple[periods.Row, int, FiscalPeriod | None]] = []
+    covers: list[periods.Row] = []
     reports: dict[str, tuple[dt.date, int]] = {}
     for row in dedupe(mapped):
         if entries[index[row.tag][0]].kind == "cover":
@@ -603,20 +645,14 @@ def build_records(
     return list(records.values()), dropped
 
 
-def to_period_row(row: RawRow) -> "periods.Row":
-    return periods.Row(
-        start=row.start, end=row.end, form=row.form, fp=row.fp, fy=row.fy, filed=row.filed
-    )
-
-
-def dedupe(rows: list[RawRow]) -> list[RawRow]:
+def dedupe(rows: "list[periods.Row]") -> "list[periods.Row]":
     """Keep the first filing of each value, and each later filing that changes it."""
-    groups: dict[tuple[str, str, dt.date | None, dt.date], list[RawRow]] = defaultdict(list)
+    groups: dict[tuple[str, str, dt.date | None, dt.date], list[periods.Row]] = defaultdict(list)
     for row in rows:
         groups[(row.tag, row.unit, row.start, row.end)].append(row)
-    kept: list[RawRow] = []
+    kept: list[periods.Row] = []
     for group in groups.values():
-        last: RawRow | None = None
+        last: periods.Row | None = None
         for row in sorted(group, key=lambda r: (r.filed, r.accession)):
             if last is None or row.value != last.value:
                 kept.append(row)
@@ -624,20 +660,25 @@ def dedupe(rows: list[RawRow]) -> list[RawRow]:
     return kept
 
 
-def make_fact_id(cik: str, row: RawRow) -> str:
+def make_fact_id(cik: str, row: "periods.Row") -> str:
     start = row.start.isoformat() if row.start else ""
     key = f"{cik}|{row.tag}|{row.unit}|{start}|{row.end.isoformat()}|{row.accession}"
     return hashlib.sha1(key.encode(), usedforsecurity=False).hexdigest()[:16]
 
 
 def insert_facts(con: duckdb.DuckDBPyConnection, records: list[tuple[Any, ...]]) -> None:
-    marks = "(" + ", ".join("?" * FACT_COLUMNS) + ")"
-    for begin in range(0, len(records), INSERT_CHUNK):
-        chunk = records[begin : begin + INSERT_CHUNK]
-        con.execute(
-            f"INSERT OR IGNORE INTO facts VALUES {', '.join([marks] * len(chunk))}",
-            [value for record in chunk for value in record],
-        )
+    if not records:
+        return
+    frame = pd.DataFrame(records, columns=FACT_COLUMNS).astype(
+        {"fiscal_year": "Int64", "period_start": "object", "fiscal_period": "object"}
+    )
+    dates = ("period_start", "period_end", "known_at")
+    columns = [f"CAST({c} AS DATE)" if c in dates else c for c in FACT_COLUMNS]
+    con.register("new_facts", frame)
+    try:
+        con.execute(f"INSERT OR IGNORE INTO facts SELECT {', '.join(columns)} FROM new_facts")
+    finally:
+        con.unregister("new_facts")
 
 
 def select_entries(
@@ -676,6 +717,22 @@ def order_fact(fact: Fact) -> tuple[dt.date, str, dt.date, str, dt.date]:
     )
 
 
+def pick_best(facts: list[Fact], entries: "dict[str, MetricEntry]") -> list[Fact]:
+    """Keep one fact per metric and period: the best tag-map rank, then the newest vintage."""
+    ranks = {tag: rank for tag, (_, rank) in index_tags(entries).items()}
+
+    def score(fact: Fact) -> tuple[int, dt.date, str]:
+        return (-ranks.get(fact.tag, len(ranks)), fact.known_at, fact.accession)
+
+    best: dict[tuple[str, dt.date | None, dt.date], Fact] = {}
+    for fact in facts:
+        key = (fact.metric, fact.period_start, fact.period_end)
+        held = best.get(key)
+        if held is None or score(fact) > score(held):
+            best[key] = fact
+    return sorted(best.values(), key=order_fact)
+
+
 def keep_newest(facts: list[Fact]) -> list[Fact]:
     """Keep the newest vintage of each metric, tag and period."""
     newest: dict[tuple[str, str, dt.date | None, dt.date], Fact] = {}
@@ -711,16 +768,14 @@ def read_view(
         by_id={fact.fact_id: fact for fact in rows},
         accession_ends=accession_ends,
         splits=read_splits(con, company.ticker),
+        entries=entries,
     )
 
 
 def read_splits(con: duckdb.DuckDBPyConnection, ticker: str) -> list[dt.date]:
     from thesischeck import prices
 
-    try:
-        return [split.date for split in prices.get_splits(con, ticker)]
-    except NotLoaded:
-        return []
+    return [split.date for split in prices.get_splits(con, ticker)]
 
 
 def pick_date(counter: Counter[dt.date] | None) -> dt.date | None:
@@ -811,7 +866,7 @@ def build_grid(facts: list[Fact]) -> tuple[list[Quarter], list[Year]]:
 def resolve_metric(view: View, entry: "MetricEntry") -> list[Value]:
     from thesischeck import tagmap
 
-    return tagmap.resolve(view.facts, entry.name)
+    return tagmap.resolve_with(view.facts, entry.name, view.entries)
 
 
 def find_slot(view: View, value: Value) -> int | None:

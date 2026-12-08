@@ -203,6 +203,64 @@ class TestLoad:
 
         assert result.dropped == {"universe_not_in_sec": 1}
 
+    def test_fetches_again_when_list_changes_and_load_has_no_max_age(
+        self, con: duckdb.DuckDBPyConnection, fake: Client, universe_file: Path, web: Web
+    ):
+        companies.load_companies(con, fake)
+        connect(web, fake.cfg, [*SEC_ROWS, {"cik_str": 333, "ticker": "NEW", "title": "New"}])
+        web.pass_days(30)
+
+        result = companies.load_companies(con, fake)
+
+        assert web.list_urls() == [SEC_TICKERS_URL, SEC_TICKERS_URL]
+        assert result.rows_added == 1
+        assert companies.get_company(con, "NEW").name == "New"
+
+    def test_fetches_again_when_stored_load_is_older_than_max_age(
+        self, con: duckdb.DuckDBPyConnection, fake: Client, universe_file: Path, web: Web
+    ):
+        day = timedelta(days=1)
+        companies.load_companies(con, fake, max_age=day)
+        web.pass_days(2)
+
+        result = companies.load_companies(con, fake, max_age=day)
+
+        assert not result.skipped
+        assert web.list_urls() == [SEC_TICKERS_URL, SEC_TICKERS_URL]
+
+    def test_updates_membership_from_cache_when_universe_changes_within_max_age(
+        self, con: duckdb.DuckDBPyConnection, fake: Client, universe_file: Path, web: Web
+    ):
+        day = timedelta(days=1)
+        companies.load_companies(con, fake, max_age=day)
+        universe_file.write_text("ticker,sector\nGOOG,Information Technology\n", encoding="utf-8")
+
+        result = companies.load_companies(con, fake, max_age=day)
+
+        assert not result.skipped
+        assert companies.get_universe(con) == ["GOOG"]
+        assert web.list_urls() == [SEC_TICKERS_URL]
+
+    def test_keeps_stored_universe_when_load_fails_inside_the_write(
+        self,
+        con: duckdb.DuckDBPyConnection,
+        fake: Client,
+        universe_file: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        companies.load_companies(con, fake)
+        universe_file.write_text("ticker,sector\nGOOG,Information Technology\n", encoding="utf-8")
+
+        def break_load(*args: object) -> None:
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(companies, "write_load", break_load)
+        with pytest.raises(KeyboardInterrupt):
+            companies.load_companies(con, fake)
+
+        assert companies.get_universe(con) == ["MSFT", "NVDA"]
+        assert companies.get_company(con, "NVDA").sector == "Information Technology"
+
     def test_sends_edgar_user_agent_when_list_is_fetched(
         self, con: duckdb.DuckDBPyConnection, fake: Client, universe_file: Path, web: Web
     ):

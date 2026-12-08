@@ -7,8 +7,8 @@ from typing import Any
 
 import duckdb
 
-from thesischeck.companies import UnknownTicker, load_companies
-from thesischeck.fetch import Client
+from thesischeck.companies import UnknownTicker, clean_ticker, load_companies
+from thesischeck.fetch import BadBody, Client
 
 FACTS_URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json"
 SUBMISSIONS_URL = "https://data.sec.gov/submissions/CIK{cik}.json"
@@ -18,12 +18,21 @@ def pad_cik(cik: str | int) -> str:
     return str(cik).strip().zfill(10)
 
 
+def read_json(body: bytes) -> dict[str, Any]:
+    """Return the JSON object in `body`. Raise `ValueError` if it is not a JSON object."""
+    data = json.loads(body)
+    if not isinstance(data, dict):
+        raise ValueError("the body is not a JSON object")
+    return data
+
+
 def get(client: Client, url: str, *, max_age: timedelta | None = None) -> bytes:
     """Return the body of `url`, sent with `cfg.edgar.user_agent` and the SEC rate limit.
 
-    Raise `ConfigError` if the user agent is not set.
+    The body must be a JSON object. Raise `BadBody` if it is not.
+    On a cache miss, raise `ConfigError` if the user agent is not set.
     """
-    return client.get(url, source="edgar", max_age=max_age).content
+    return client.get(url, source="edgar", max_age=max_age, validate=read_json).content
 
 
 def get_cik(con: duckdb.DuckDBPyConnection, client: Client, ticker: str) -> str:
@@ -32,40 +41,55 @@ def get_cik(con: duckdb.DuckDBPyConnection, client: Client, ticker: str) -> str:
     On a miss, run `companies.load_companies` unless it ran in the last day.
     Raise `UnknownTicker` if the SEC list has no such ticker.
     """
-    symbol = ticker.strip().upper()
+    symbol = clean_ticker(ticker)
     query = "SELECT cik FROM companies WHERE ticker = ?"
     row = con.execute(query, [symbol]).fetchone()
     if row is None:
         load_companies(con, client, max_age=timedelta(days=1))
         row = con.execute(query, [symbol]).fetchone()
     if row is None:
-        raise UnknownTicker(ticker)
+        raise UnknownTicker(symbol)
     return str(row[0])
 
 
 def get_company_facts(
-    client: Client, cik: str, *, max_age: timedelta = timedelta(days=1)
+    client: Client, cik: str, *, max_age: timedelta | None = timedelta(days=1)
 ) -> dict[str, Any]:
     """Return the parsed company-facts document for `cik`."""
-    return json.loads(get(client, FACTS_URL.format(cik=pad_cik(cik)), max_age=max_age))
+    return read_json(get(client, FACTS_URL.format(cik=pad_cik(cik)), max_age=max_age))
 
 
 def get_submissions(
-    client: Client, cik: str, *, max_age: timedelta = timedelta(days=1)
+    client: Client, cik: str, *, max_age: timedelta | None = timedelta(days=1)
 ) -> dict[str, Any]:
     """Return the parsed submissions document for `cik`."""
-    return json.loads(get(client, SUBMISSIONS_URL.format(cik=pad_cik(cik)), max_age=max_age))
+    return read_json(get(client, SUBMISSIONS_URL.format(cik=pad_cik(cik)), max_age=max_age))
+
+
+def read_member(archive: zipfile.ZipFile, cik: str) -> dict[str, Any] | None:
+    """Return the company-facts document of `cik` from an open bulk archive, or None.
+
+    Raise `BadBody` if the member is not a JSON object.
+    """
+    name = f"CIK{pad_cik(cik)}.json"
+    try:
+        body = archive.read(name)
+    except KeyError:
+        return None
+    try:
+        return read_json(body)
+    except ValueError:
+        raise BadBody(f"{archive.filename}!{name}", "Download the bulk archive again.") from None
 
 
 def read_bulk(path: Path, ciks: Sequence[str]) -> Iterator[tuple[str, dict[str, Any]]]:
     """Return an iterator of `(cik, company-facts document)` for each CIK in the bulk archive.
 
     A CIK that has no member in the archive yields nothing.
+    Raise `BadBody` for a member that is not a JSON object.
     """
     with zipfile.ZipFile(path) as archive:
-        members = set(archive.namelist())
         for cik in ciks:
-            padded = pad_cik(cik)
-            name = f"CIK{padded}.json"
-            if name in members:
-                yield padded, json.loads(archive.read(name))
+            document = read_member(archive, cik)
+            if document is not None:
+                yield pad_cik(cik), document

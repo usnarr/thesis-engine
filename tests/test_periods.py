@@ -340,6 +340,15 @@ class TestDeriveQuarters:
         with pytest.raises(ValueError, match="unknown metric kind"):
             periods.derive_quarters([], "ratio")
 
+    @pytest.mark.parametrize("newest_first", [False, True])
+    def test_keeps_newest_value_when_one_fiscal_period_has_two_values(self, newest_first: bool):
+        old = make_point(D(2024, 7, 31), 55.0, 2025, "Q2", D(2024, 8, 20))
+        new = make_point(D(2024, 7, 31), 54.0, 2025, "Q2", D(2025, 8, 20))
+
+        [quarter] = periods.derive_quarters([new, old] if newest_first else [old, new], "stock")
+
+        assert (quarter.value, quarter.known_at) == (54.0, D(2025, 8, 20))
+
 
 class TestSumTtm:
     def test_sums_four_quarters_when_10k_is_not_yet_filed(self):
@@ -409,9 +418,11 @@ class TestSumTtm:
         assert ttm.value is None
         assert ttm.warnings == ["missing_quarter:FY2024Q4"]
 
-    def test_raises_not_loaded_when_no_quarter_exists(self):
-        with pytest.raises(NotLoaded):
+    def test_raises_value_error_and_not_not_loaded_when_no_quarter_exists(self):
+        with pytest.raises(ValueError, match="no quarter") as error:
             periods.sum_ttm([], "flow")
+
+        assert not isinstance(error.value, NotLoaded)
 
     def test_returns_none_with_missing_quarter_when_latest_stock_value_is_none(self):
         point = make_point(D(2024, 7, 31), 55.0, 2025, "Q2", D(2024, 8, 20))
@@ -433,6 +444,15 @@ class TestCheckSplits:
 
         assert (min(known), max(known)) == (D(2024, 5, 20), D(2025, 3, 10))
         assert checked.value == ttm.value
+        assert "split_in_window" in checked.warnings
+
+    def test_warns_when_split_date_equals_the_newest_input(self):
+        ttm = get_ttm("eps_diluted", ALL)
+
+        checked = periods.check_splits(
+            ttm, [D(2024, 5, 20), D(2025, 3, 10)], [D(2025, 3, 10)], "per_share"
+        )
+
         assert "split_in_window" in checked.warnings
 
     def test_adds_no_warning_when_split_is_after_the_newest_input(self):

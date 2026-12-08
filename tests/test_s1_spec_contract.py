@@ -61,7 +61,8 @@ SIGNATURES: list[tuple[Callable[..., Any], str]] = [
     (
         fetch.Client.get,
         "(self, url, *, source, params=None, headers=None, secret_params=(), "
-        "max_age=None, public_only=False, max_redirects=5, max_bytes=None)",
+        "max_age=None, public_only=False, max_redirects=5, max_bytes=None, "
+        "secret_headers=(), validate=None)",
     ),
     (
         fetch.Client.post,

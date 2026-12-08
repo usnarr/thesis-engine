@@ -66,14 +66,25 @@ def list_defs() -> list[MetricDef]:
 
 
 def resolve(rows: list[Fact], metric: str) -> list[Value]:
-    """Return the values of `metric` from `rows`, using the first tag entry that has data.
+    """Return the values of `metric` from `rows`, oldest first, with the bundled map.
 
-    Return one value per period that holds a row of the metric, oldest first.
-    Rows match an entry by `tag`. Each row holds the filed value. The entry applies its sign.
-    A period where no entry resolves gives `value = None` and `missing_input:<metric>`.
+    Return one value per period that holds a row of a tag of the metric or of its sum parts.
+    In each period, use the newest vintage of each tag. The first entry that resolves, a tag
+    or a sum, gives the value. Each row holds the filed value, and the entry applies its sign.
+    An entry after the first adds `fallback:<rank>`. A later entry that resolves to a value
+    more than 0.5% away adds `tag_conflict`. A sum with a missing optional part adds
+    `assumed_zero:<part>`. A period where no entry resolves gives `value = None` and
+    `missing_input:<metric>`.
     Raise `UnknownMetric` if the map has no such metric.
     """
-    metrics = load_map()
+    return resolve_with(rows, metric, load_map())
+
+
+def resolve_with(rows: list[Fact], metric: str, metrics: dict[str, MetricEntry]) -> list[Value]:
+    """Return `resolve(rows, metric)` with `metrics`, the result of `load_map`.
+
+    A caller that resolves many metrics passes the map, so the file is parsed once.
+    """
     if metric not in metrics:
         raise UnknownMetric(metric)
     return _resolve(rows, metric, metrics)
@@ -87,7 +98,7 @@ def _resolve(rows: list[Fact], metric: str, metrics: dict[str, MetricEntry]) -> 
     for row in by_id.values():
         newest = periods.setdefault((row.period_start, row.period_end), {})
         held = newest.get(row.tag)
-        if held is None or _vintage(row) > _vintage(held):
+        if held is None or _get_vintage(row) > _get_vintage(held):
             newest[row.tag] = row
 
     parts = {
@@ -151,7 +162,7 @@ def _build(
     start, end = key
     rank, hit = next(((i, hit) for i, hit in enumerate(hits) if hit is not None), (0, None))
     if hit is None:
-        row = max(found, key=_vintage)
+        row = max(found, key=_get_vintage)
         return Value(
             **_describe(row, start),
             metric=entry.name,
@@ -171,7 +182,7 @@ def _build(
         warnings.append("tag_conflict")
     is_sum = isinstance(entry.entries[rank], SumEntry)
     return Value(
-        **_describe(max(used, key=_vintage), start),
+        **_describe(max(used, key=_get_vintage), start),
         metric=entry.name,
         value=hit.value,
         unit=entry.unit,
@@ -195,7 +206,7 @@ def _describe(row: Fact, start: dt.date | None) -> dict[str, Any]:
     }
 
 
-def _vintage(row: Fact) -> tuple[dt.date, str, str]:
+def _get_vintage(row: Fact) -> tuple[dt.date, str, str]:
     return (row.known_at, row.accession, row.fact_id)
 
 

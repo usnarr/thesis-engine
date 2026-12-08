@@ -218,12 +218,13 @@ class TestResolve:
 
         assert value.value == 40
 
-    def test_takes_newest_known_at_when_one_tag_has_two_vintages(self):
+    @pytest.mark.parametrize("newest_first", [False, True])
+    def test_takes_newest_known_at_when_one_tag_has_two_vintages(self, newest_first: bool):
         tag = "RevenueFromContractWithCustomerExcludingAssessedTax"
         old = fact(tag, 120, known_at=dt.date(2024, 8, 20))
         new = fact(tag, 118, known_at=dt.date(2025, 8, 20))
 
-        value = one([new, old], "revenue")
+        value = one([new, old] if newest_first else [old, new], "revenue")
 
         assert value.value == 118
         assert value.known_at == dt.date(2025, 8, 20)

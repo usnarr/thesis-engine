@@ -5,7 +5,7 @@ from typing import Any
 import duckdb
 import pytest
 from fastapi.testclient import TestClient
-from rows import CIK, FILINGS, TEST_LINES, Line, make_document
+from rows import CIK, FILINGS, RESTATED, TEST_LINES, Line, make_document
 from web import Web, get_facts_url
 
 from thesischeck import companies, facts, fetch, macro, prices
@@ -37,6 +37,16 @@ def chained(con: duckdb.DuckDBPyConnection, cfg: Config, source: Web) -> duckdb.
     facts.load(con, client, ["TEST"])
     prices.load(con, client, ["TEST"])
     macro.load(con, client, ["us10y"])
+    return con
+
+
+@pytest.fixture
+def restated(con: duckdb.DuckDBPyConnection, cfg: Config, source: Web) -> duckdb.DuckDBPyConnection:
+    """Return the store after a load of TEST with Q2 FY2025 revenue restated to 118 in 2025."""
+    source.pages[get_facts_url(CIK)] = json.dumps(make_document([*TEST_LINES, RESTATED])).encode()
+    client = source.connect(cfg, con)
+    companies.load_companies(con, client)
+    facts.load(con, client, ["TEST"])
     return con
 
 
@@ -75,13 +85,13 @@ class TestStatementsRoute:
         assert response.status_code == 404
         assert "ZZZZ" in response.json()["detail"]
 
-    def test_returns_404_not_loaded_when_ticker_has_no_facts(
+    def test_returns_404_with_not_loaded_message_when_ticker_has_no_facts(
         self, stocked: duckdb.DuckDBPyConnection, api: TestClient
     ):
         response = api.get("/facts/OTHER")
 
         assert response.status_code == 404
-        assert response.json() == {"detail": "not loaded"}
+        assert response.json() == {"detail": str(companies.NotLoaded("facts", "OTHER"))}
 
 
 class TestSeriesRoute:
@@ -94,6 +104,23 @@ class TestSeriesRoute:
 
         assert response.status_code == 200
         assert [item["value"] for item in response.json()["items"]] == [450.0, 500.0]
+
+    @pytest.mark.parametrize(
+        ("as_of", "expected"),
+        [("2025-08-19", (120.0, "2024-08-20")), ("2025-08-20", (118.0, "2025-08-20"))],
+    )
+    def test_returns_value_known_on_as_of_when_q2_revenue_was_restated(
+        self,
+        restated: duckdb.DuckDBPyConnection,
+        api: TestClient,
+        as_of: str,
+        expected: tuple[float, str],
+    ):
+        response = api.get("/facts/TEST/revenue", params={"freq": "quarter", "as_of": as_of})
+
+        [q2] = [item for item in response.json()["items"] if item["period_end"] == "2024-07-31"]
+        assert response.status_code == 200
+        assert (q2["value"], q2["known_at"]) == expected
 
     def test_returns_404_with_detail_when_metric_is_unknown(
         self, stocked: duckdb.DuckDBPyConnection, api: TestClient
@@ -179,10 +206,13 @@ class TestPricesRoute:
         assert {item["ticker"] for item in items} == {"TEST"}
         assert items[0]["bar_id"] == "price:TEST:2024-06-03"
 
-    def test_returns_404_not_loaded_when_ticker_has_no_prices(
+    def test_returns_404_with_not_loaded_message_when_ticker_has_no_prices(
         self, stocked: duckdb.DuckDBPyConnection, api: TestClient
     ):
-        assert api.get("/prices/OTHER").json() == {"detail": "not loaded"}
+        response = api.get("/prices/OTHER")
+
+        assert response.status_code == 404
+        assert response.json() == {"detail": str(companies.NotLoaded("prices", "OTHER"))}
 
 
 class TestMacroRoute:
@@ -230,6 +260,26 @@ class TestCoverageRoute:
         assert api.get("/coverage", params={"ticker": "ZZZZ"}).status_code == 404
 
 
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/companies/TEST",
+        "/facts/TEST",
+        "/facts/TEST/revenue",
+        "/prices/TEST",
+        "/macro/us10y",
+        "/coverage",
+    ],
+)
+def test_read_route_returns_404_and_fetches_nothing_when_store_is_empty(
+    loader: TestClient, source: Web, path: str
+):
+    response = loader.get(path)
+
+    assert response.status_code == 404
+    assert source.list_urls() == []
+
+
 class TestLoadRoute:
     def test_loads_facts_through_real_client_when_source_is_facts(
         self, loader: TestClient, source: Web
@@ -250,20 +300,42 @@ class TestLoadRoute:
         loader.post("/load", json={"tickers": ["TEST"], "sources": ["facts"]})
 
         assert macro.FRED_URL not in source.list_urls()
-        assert loader.get("/prices/TEST").json() == {"detail": "not loaded"}
+        assert loader.get("/prices/TEST").status_code == 404
 
-    def test_returns_502_when_source_answers_404(self, loader: TestClient, source: Web):
-        del source.pages[get_facts_url(CIK)]
+    def test_returns_200_with_error_result_and_loads_next_ticker_when_first_answers_404(
+        self, loader: TestClient
+    ):
+        response = loader.post("/load", json={"tickers": ["OTHER", "TEST"], "sources": ["facts"]})
+
+        items = response.json()["items"]
+        assert response.status_code == 200
+        assert [(item["key"], item["warnings"]) for item in items] == [
+            ("OTHER", ["error:not_found"]),
+            ("TEST", []),
+        ]
+        assert items[0]["rows_added"] == 0
+        assert items[1]["rows_added"] > 0
+
+    def test_returns_502_with_message_when_load_raises_bad_body(
+        self, loader: TestClient, monkeypatch: pytest.MonkeyPatch
+    ):
+        def fail(*args: Any, **kwargs: Any) -> None:
+            raise fetch.BadBody("https://example.com/x")
+
+        monkeypatch.setattr(facts, "load", fail)
 
         response = loader.post("/load", json={"tickers": ["TEST"], "sources": ["facts"]})
 
         assert response.status_code == 502
+        assert response.json()["detail"].startswith("the body of https://example.com/x")
 
-    def test_returns_404_when_ticker_is_unknown(self, loader: TestClient):
+    def test_returns_200_with_unknown_ticker_result_when_ticker_is_unknown(
+        self, loader: TestClient
+    ):
         response = loader.post("/load", json={"tickers": ["ZZZZ"], "sources": ["facts"]})
 
-        assert response.status_code == 404
-        assert "ZZZZ" in response.json()["detail"]
+        assert response.status_code == 200
+        assert response.json()["items"][0]["warnings"] == ["error:unknown_ticker"]
 
     def test_returns_500_with_variable_name_when_fred_key_is_unset(
         self, loader: TestClient, config: Config, monkeypatch: pytest.MonkeyPatch

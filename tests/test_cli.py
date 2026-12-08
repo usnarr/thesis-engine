@@ -49,7 +49,22 @@ class TestOpenapi:
 
         schema = json.loads(result.output)
         assert result.exit_code == 0
-        assert set(schema["paths"]) >= {"/health", "/runs", "/runs/{run_id}", "/evals", "/demo"}
+        assert set(schema["paths"]) == {
+            "/health",
+            "/runs",
+            "/runs/{run_id}",
+            "/evals",
+            "/demo",
+            "/fact-metrics",
+            "/companies/{ticker}",
+            "/facts/{ticker}",
+            "/facts/{ticker}/{metric}",
+            "/fact/{fact_id}",
+            "/prices/{ticker}",
+            "/macro/{name}",
+            "/coverage",
+            "/load",
+        }
 
 
 @pytest.fixture

@@ -1,3 +1,4 @@
+import json
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -39,6 +40,14 @@ class Fakes:
         self.requests.append(request)
         self.starts.append(self.t)
         return self.handler(request)
+
+
+class BrokenStream(httpx.SyncByteStream):
+    """A body that breaks after its first chunk, like a connection reset."""
+
+    def __iter__(self) -> Iterator[bytes]:
+        yield b"part"
+        raise httpx.RemoteProtocolError("peer closed connection")
 
 
 def ok(request: httpx.Request) -> httpx.Response:
@@ -116,6 +125,12 @@ class TestConnect:
         with fetch.connect(cfg) as client:
             assert client.cfg is cfg
 
+    def test_now_is_utc_without_zone_when_clock_is_fake(self, config: Config):
+        client, fakes = setup(config)
+        fakes.sleep(60)
+
+        assert client.now() == datetime(2026, 1, 5, 12, 1)
+
 
 class TestCache:
     def test_second_call_reads_cache_when_url_repeats(self, config: Config):
@@ -179,6 +194,17 @@ class TestCache:
         assert response.cache_hit is False
         assert len(fakes.requests) == 2
 
+    def test_raises_too_large_naming_the_limit_when_cached_body_exceeds_max_bytes(
+        self, config: Config
+    ):
+        client, fakes = setup(config)
+        client.get("https://example.com/a", source="test")
+
+        with pytest.raises(fetch.TooLarge, match="larger than 3 bytes"):
+            client.get("https://example.com/a", source="test", max_bytes=3)
+
+        assert len(fakes.requests) == 1
+
     def test_guarded_call_skips_entry_when_stored_without_guard(self, config: Config):
         client, fakes = setup(config, hosts={"example.com": [PUBLIC_IP]})
 
@@ -204,11 +230,13 @@ class TestSecretParams:
         )
         second = client.get("https://example.com/series", source="fred", params={"id": "X"})
 
+        [meta_path] = [path for path in cache_files(client.cfg) if path.suffix == ".json"]
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
         assert fakes.requests[0].url.params["api_key"] == "K"
         assert len(fakes.requests) == 1
         assert second.cache_hit is True
         assert "api_key" not in first.url
-        assert all("K" not in path.name for path in cache_files(client.cfg))
+        assert meta["url"] == "https://example.com/series?id=X"
         assert all(b"api_key" not in path.read_bytes() for path in cache_files(client.cfg))
         assert all("K" not in str(value) for row in outbound_rows(con) for value in row)
 
@@ -271,6 +299,58 @@ class TestRetry:
         client.get("https://example.com/a", source="test")
 
         assert fakes.sleeps == [fetch.MAX_WAIT_S]
+
+    def test_retries_when_transport_raises_remote_protocol_error(self, config: Config):
+        calls = iter([True, False])
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if next(calls):
+                raise httpx.RemoteProtocolError("peer closed connection", request=request)
+            return httpx.Response(200, content=b"done")
+
+        client, fakes = setup(config, handler)
+
+        response = client.get("https://example.com/a", source="test")
+
+        assert response.content == b"done"
+        assert len(fakes.requests) == 2
+
+    @pytest.mark.parametrize("max_bytes", [None, 100])
+    def test_retries_when_connection_resets_in_the_middle_of_the_body(
+        self, config: Config, max_bytes: int | None
+    ):
+        calls = iter([True, False])
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if next(calls):
+                return httpx.Response(200, stream=BrokenStream())
+            return httpx.Response(200, content=b"whole")
+
+        client, fakes = setup(config, handler)
+
+        response = client.get("https://example.com/a", source="test", max_bytes=max_bytes)
+
+        assert response.content == b"whole"
+        assert len(fakes.requests) == 2
+
+    def test_raises_refused_without_secret_when_network_fails_after_retries(self, config: Config):
+        def handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("connection refused", request=request)
+
+        client, fakes = setup(config, handler)
+
+        with pytest.raises(fetch.Refused, match="network error: ConnectError") as caught:
+            client.get(
+                "https://example.com/a",
+                source="test",
+                params={"api_key": "SECRET"},
+                secret_params=("api_key",),
+            )
+
+        assert len(fakes.requests) == 4
+        assert "SECRET" not in str(caught.value)
+        assert caught.value.__cause__ is None
+        assert caught.value.__context__ is None
 
     def test_reads_retry_after_when_value_is_an_http_date(self):
         now = datetime(2026, 1, 5, 12, 0, 0, tzinfo=UTC)
@@ -356,13 +436,83 @@ class TestRedirects:
 
         assert response.url == "https://example.com/5"
 
-    def test_drops_authorization_when_redirect_changes_host(self, config: Config):
+    def test_drops_credentials_and_secret_header_when_redirect_changes_host(self, config: Config):
         client, fakes = setup(config, redirects({"/a": "https://other.example/b"}))
+        sent = {"Authorization": "x", "Cookie": "c=1", "X-Key": "T1", "X-Plain": "p"}
 
-        client.get("https://example.com/a", source="test", headers={"Authorization": "x"})
+        client.get("https://example.com/a", source="test", headers=sent, secret_headers=("x-key",))
 
-        assert "authorization" in fakes.requests[0].headers
-        assert "authorization" not in fakes.requests[1].headers
+        first, second = (request.headers for request in fakes.requests)
+        assert {"authorization", "cookie", "x-key", "x-plain"} <= set(first)
+        assert not {"authorization", "cookie", "x-key"} & set(second)
+        assert second["x-plain"] == "p"
+
+    def test_keeps_headers_when_redirect_stays_on_the_host(self, config: Config):
+        client, fakes = setup(config, redirects({"/a": "/b"}))
+
+        client.get(
+            "https://example.com/a",
+            source="test",
+            headers={"Authorization": "x", "X-Key": "T1"},
+            secret_headers=("x-key",),
+        )
+
+        assert fakes.requests[1].headers["authorization"] == "x"
+        assert fakes.requests[1].headers["x-key"] == "T1"
+
+    def test_drops_edgar_user_agent_when_redirect_changes_host(self, config: Config):
+        agent = "Test test@example.com"
+        client, fakes = setup(
+            config, redirects({"/a": "https://other.example/b"}), user_agent=agent
+        )
+
+        client.get("https://example.com/a", source="edgar")
+
+        assert fakes.requests[0].headers["user-agent"] == agent
+        assert fakes.requests[1].headers["user-agent"] != agent
+
+    def test_keeps_secret_header_out_of_key_when_get_names_it(self, config: Config):
+        client, fakes = setup(config)
+
+        for token in ("T1", "T2"):
+            client.get(
+                "https://example.com/a",
+                source="test",
+                headers={"X-Key": token},
+                secret_headers=("x-key",),
+            )
+
+        assert len(fakes.requests) == 1
+
+    @pytest.mark.parametrize("status", [301, 302, 303])
+    def test_sends_get_without_body_when_post_is_redirected(self, config: Config, status: int):
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/search":
+                return httpx.Response(status, headers={"Location": "/result"})
+            return httpx.Response(200, content=b"final")
+
+        client, fakes = setup(config, handler)
+
+        client.post("https://example.com/search", source="s", json={"q": "a"})
+
+        assert [(r.method, r.url.path) for r in fakes.requests] == [
+            ("POST", "/search"),
+            ("GET", "/result"),
+        ]
+        assert fakes.requests[1].content == b""
+
+    def test_keeps_post_and_body_when_status_is_307(self, config: Config):
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/search":
+                return httpx.Response(307, headers={"Location": "/again"})
+            return httpx.Response(200, content=b"final")
+
+        client, fakes = setup(config, handler)
+
+        client.post("https://example.com/search", source="s", json={"q": "a"})
+
+        assert fakes.requests[1].method == "POST"
+        assert fakes.requests[1].content == b'{"q":"a"}'
 
 
 class TestPublicOnly:
@@ -496,6 +646,31 @@ class TestOutbound:
 
         assert outbound_rows(con) == [("test", "example.com", "/a", 503, 0, False)]
 
+    def test_writes_one_row_per_hop_when_server_redirects(
+        self, config: Config, con: duckdb.DuckDBPyConnection
+    ):
+        client, _ = setup(config, redirects({"/a": "https://other.example/b"}), con=con)
+
+        client.get("https://example.com/a", source="test")
+
+        assert outbound_rows(con) == [
+            ("test", "example.com", "/a", 302, 0, False),
+            ("test", "other.example", "/b", 200, 5, False),
+        ]
+
+    def test_writes_status_0_row_when_network_fails_after_retries(
+        self, config: Config, con: duckdb.DuckDBPyConnection
+    ):
+        def handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ReadTimeout("timed out", request=request)
+
+        client, _ = setup(config, handler, con=con)
+
+        with pytest.raises(fetch.Refused):
+            client.get("https://example.com/a", source="test")
+
+        assert outbound_rows(con) == [("test", "example.com", "/a", 0, 0, False)]
+
     def test_log_writes_the_given_row_when_called_directly(
         self, config: Config, con: duckdb.DuckDBPyConnection
     ):
@@ -504,6 +679,51 @@ class TestOutbound:
         client.log(source="yf", host="query1.test", path="/v8", status=200, size=9, cache_hit=False)
 
         assert outbound_rows(con) == [("yf", "query1.test", "/v8", 200, 9, False)]
+
+
+class TestValidate:
+    def test_raises_bad_body_and_caches_nothing_when_validate_fails(self, config: Config):
+        client, fakes = setup(config, lambda request: httpx.Response(200, content=b"<html>"))
+
+        for _ in range(2):
+            with pytest.raises(fetch.BadBody, match=r"example\.com/a"):
+                client.get("https://example.com/a", source="test", validate=json.loads)
+
+        assert len(fakes.requests) == 2
+        assert list(cache_files(client.cfg)) == []
+
+    def test_caches_body_when_validate_passes(self, config: Config):
+        client, fakes = setup(config, lambda request: httpx.Response(200, content=b'{"a": 1}'))
+
+        client.get("https://example.com/a", source="test", validate=json.loads)
+        again = client.get("https://example.com/a", source="test", validate=json.loads)
+
+        assert again.cache_hit is True
+        assert len(fakes.requests) == 1
+
+
+class TestMessages:
+    def test_redact_strips_userinfo_and_secret_params_when_url_has_both(self):
+        url = httpx.URL("https://user:pw@example.com/a?key=K&id=1")
+
+        assert str(fetch.redact(url, ["key"])) == "https://example.com/a?id=1"
+
+    def test_offline_miss_names_the_config_key_when_raised(self, config: Config):
+        client, _ = setup(config, offline=True)
+
+        with pytest.raises(fetch.OfflineMiss, match=r"fetch\.offline"):
+            client.get("https://example.com/a", source="test")
+
+    @pytest.mark.parametrize(
+        ("url", "reason"), [("ftp://x/a", "scheme 'ftp'"), ("https:///a", "no host")]
+    )
+    def test_refusal_names_the_problem_when_url_is_not_allowed(
+        self, config: Config, url: str, reason: str
+    ):
+        client, _ = setup(config)
+
+        with pytest.raises(fetch.Refused, match=reason):
+            client.get(url, source="test")
 
 
 class TestPost:

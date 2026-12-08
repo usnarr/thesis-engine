@@ -6,7 +6,7 @@ from typing import Any
 
 import duckdb
 import pytest
-from rows import CIK, RESTATED, TEST_LINES, Line, make_document
+from rows import CIK, RESTATED, TAGS, TEST_LINES, Line, build_rows, make_document
 from web import Web, get_facts_url
 
 from thesischeck import facts, store, tagmap
@@ -41,6 +41,13 @@ def build_document(*, restated: float | None = RESTATED.value) -> dict[str, Any]
 
 def set_document(web: Web, document: dict[str, Any]) -> None:
     web.pages[get_facts_url(CIK)] = json.dumps(document).encode()
+
+
+def add_revenue_tag(document: dict[str, Any], concept: str, value: float) -> None:
+    """Report Q2 FY2025 revenue under the us-gaap `concept`, in the Q2 FY2026 10-Q."""
+    [row] = build_rows([RESTATED._replace(value=value)])
+    item = {key: val for key, val in row.items() if key not in ("metric", "unit")}
+    document["facts"]["us-gaap"][concept] = {"units": {"USD": [item]}}
 
 
 @pytest.fixture
@@ -201,6 +208,85 @@ class TestLoad:
         assert result.rows_added == 0
         assert result.warnings == ["unsupported:no_us_gaap"]
 
+    def test_returns_error_and_loads_next_ticker_when_first_document_is_not_found(self, con, sec):
+        missing, found = facts.load(con, sec, ["OTHER", "TEST"])
+
+        assert (missing.key, missing.rows_added, missing.warnings) == (
+            "OTHER",
+            0,
+            ["error:not_found"],
+        )
+        assert (found.key, found.warnings) == ("TEST", [])
+        assert found.rows_added > 0
+
+    def test_returns_error_and_loads_next_ticker_when_first_ticker_is_unknown(self, con, sec):
+        unknown, found = facts.load(con, sec, ["ZZZZ", "TEST"])
+
+        assert (unknown.key, unknown.rows_total, unknown.warnings) == (
+            "ZZZZ",
+            0,
+            ["error:unknown_ticker"],
+        )
+        assert found.rows_added > 0
+
+    def test_returns_bad_body_when_document_is_not_json(self, con, source, sec):
+        source.pages[get_facts_url(CIK)] = b"<html>busy</html>"
+
+        [result] = facts.load(con, sec, ["TEST"])
+
+        assert result.warnings == ["error:bad_body"]
+
+    def test_writes_nothing_when_load_fails_inside_the_write(self, con, sec, monkeypatch):
+        def break_load(*args: object) -> None:
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(facts, "write_load", break_load)
+        with pytest.raises(KeyboardInterrupt):
+            facts.load(con, sec, ["TEST"])
+
+        assert con.execute("SELECT count(*) FROM facts").fetchone() == (0,)
+        assert con.execute("SELECT sic FROM companies WHERE ticker = 'TEST'").fetchone() == (None,)
+
+    def test_counts_row_as_malformed_when_row_has_no_filed_date(self, con, source, sec):
+        document = build_document()
+        units = document["facts"]["us-gaap"]["NetIncomeLoss"]["units"]["USD"]
+        del units[0]["filed"]
+        set_document(source, document)
+
+        [result] = facts.load(con, sec, ["TEST"])
+
+        assert result.dropped["malformed"] == 1
+
+    def test_strips_and_upper_cases_ticker_at_every_entry_when_ticker_has_spaces(self, con, sec):
+        [result] = facts.load(con, sec, [" test "])
+
+        assert result.key == "TEST"
+        assert facts.get_facts(con, " test ")
+        assert facts.ttm(con, " test ", "revenue").ticker == "TEST"
+        assert facts.get_series(con, " test ", "revenue")
+        assert facts.get_statements(con, " test ").ticker == "TEST"
+        assert {c.ticker for c in facts.get_coverage(con, [" test "])} == {"TEST"}
+
+    def test_opens_bulk_archive_once_when_loading_two_tickers(
+        self, con, source, sec, tmp_path, monkeypatch
+    ):
+        bulk = tmp_path / "companyfacts.zip"
+        with zipfile.ZipFile(bulk, "w") as archive:
+            archive.writestr(f"CIK{CIK}.json", json.dumps(build_document()))
+        opened: list[object] = []
+        real = zipfile.ZipFile
+
+        def open_archive(*args: Any, **kwargs: Any) -> zipfile.ZipFile:
+            opened.append(args[0])
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(zipfile, "ZipFile", open_archive)
+
+        results = facts.load(con, sec, ["TEST", "TESTB"], bulk=bulk)
+
+        assert [r.warnings for r in results] == [[], []]
+        assert opened == [bulk]
+
 
 class TestFacts:
     def test_hides_later_rows_when_as_of_is_before_the_10k(self, loaded):
@@ -275,6 +361,28 @@ class TestFacts:
 
     def test_returns_none_when_fact_id_is_unknown(self, loaded):
         assert facts.get_fact(loaded, "0000000000000000") is None
+
+    def test_keeps_best_ranked_tag_per_period_when_a_newer_fallback_tag_reports_it(
+        self, con, source, sec
+    ):
+        document = build_document(restated=None)
+        add_revenue_tag(document, "Revenues", 121.0)
+        set_document(source, document)
+        facts.load(con, sec, ["TEST"])
+
+        newest = find_q2_revenue(facts.get_facts(con, "TEST", ["revenue"]))
+        every = facts.get_facts(con, "TEST", ["revenue"], vintages=True)
+        visible = find_q2_revenue(facts.as_of(every, D(2025, 9, 1)))
+        [quarter] = [
+            v
+            for v in facts.get_quarters(con, "TEST", ["revenue"])["revenue"]
+            if v.fiscal_label == "FY2025Q2"
+        ]
+
+        assert [(f.value, f.tag) for f in newest] == [(120.0, TAGS["revenue"])]
+        assert [(f.value, f.tag) for f in visible] == [(120.0, TAGS["revenue"])]
+        assert len(find_q2_revenue(every)) == 2
+        assert (quarter.value, quarter.warnings) == (120.0, ["tag_conflict"])
 
 
 class TestSeries:
@@ -363,6 +471,86 @@ class TestTtm:
         assert found.value is None
         assert "missing_quarter:FY2023Q4" in found.warnings
 
+    def test_says_nothing_is_known_when_as_of_is_before_the_first_filing(self, loaded):
+        with pytest.raises(facts.NotLoaded, match="nothing known on or before 2020-01-01"):
+            facts.ttm(loaded, "TEST", "revenue", as_of=D(2020, 1, 1))
+
+
+@pytest.mark.parametrize(
+    "read",
+    [
+        lambda con: facts.get_quarters(con, "TEST"),
+        lambda con: facts.get_statements(con, "TEST", freq="ttm"),
+        lambda con: facts.get_series(con, "TEST", "gross_profit", freq="annual"),
+        lambda con: facts.ttm(con, "TEST", "cfo"),
+        lambda con: facts.get_coverage(con),
+        lambda con: facts.get_facts(con, "TEST", ["revenue"]),
+    ],
+)
+def test_parses_tag_map_once_when_a_read_runs(loaded, monkeypatch, read):
+    parsed: list[object] = []
+    real = tagmap._parse
+
+    def parse(raw: dict[str, Any]) -> dict[str, tagmap.MetricEntry]:
+        parsed.append(raw)
+        return real(raw)
+
+    monkeypatch.setattr(tagmap, "_parse", parse)
+
+    read(loaded)
+
+    assert len(parsed) == 1
+
+
+GRID = (
+    facts.Quarter(2025, 1, D(2024, 2, 1), D(2024, 4, 30)),
+    facts.Quarter(2025, 2, D(2024, 5, 1), D(2024, 7, 31)),
+)
+
+
+class TestMakeQuarters:
+    @staticmethod
+    def make_value(value: float, year: int, period: str, known_at: D) -> Value:
+        return Value.model_validate(
+            {
+                "ticker": "TEST",
+                "metric": "revenue",
+                "value": value,
+                "unit": "USD",
+                "period": "Q",
+                "period_start": D(2024, 5, 1),
+                "period_end": D(2024, 7, 31),
+                "fiscal_year": year,
+                "fiscal_period": period,
+                "fiscal_label": f"FY{year}{period}",
+                "known_at": known_at,
+                "formula_id": "reported",
+            }
+        )
+
+    @pytest.mark.parametrize("newest_first", [False, True])
+    def test_keeps_newest_value_when_two_values_meet_in_one_slot(self, newest_first: bool):
+        view = facts.View(
+            ticker="TEST",
+            facts=[],
+            quarters=list(GRID),
+            years=[],
+            by_id={},
+            accession_ends={},
+            splits=[],
+            entries=MAP,
+        )
+        filed = self.make_value(120.0, 2025, "Q2", D(2024, 8, 20))
+        relabeled = self.make_value(118.0, 2026, "Q1", D(2025, 8, 20))
+        resolved = [relabeled, filed] if newest_first else [filed, relabeled]
+
+        quarters = facts.make_quarters(view, MAP["revenue"], resolved)
+
+        assert [(q.fiscal_label, q.value) for q in quarters] == [
+            ("FY2025Q1", None),
+            ("FY2025Q2", 118.0),
+        ]
+
 
 class TestStatements:
     def test_returns_aligned_lines_newest_first_when_freq_is_quarter(self, loaded):
@@ -413,6 +601,22 @@ class TestCoverage:
 
         assert found["gross_profit"].status == "not_applicable"
         assert found["revenue"].status == "ok"
+
+    def test_reports_fallback_with_rank_two_when_only_third_revenue_tag_is_filed(
+        self, con, source, sec
+    ):
+        document = build_document(restated=None)
+        document["facts"]["us-gaap"]["SalesRevenueNet"] = document["facts"]["us-gaap"].pop(
+            TAGS["revenue"].split(":")[1]
+        )
+        set_document(source, document)
+        facts.load(con, sec, ["TEST"])
+
+        found = {c.metric: c for c in facts.get_coverage(con, ["TEST"])}
+
+        assert found["revenue"].status == "fallback"
+        assert found["revenue"].rank_used == 2
+        assert found["revenue"].tag_used == "us-gaap:SalesRevenueNet"
 
     def test_covers_universe_and_unloaded_tickers_when_tickers_is_none(self, loaded):
         found = facts.get_coverage(loaded)

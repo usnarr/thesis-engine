@@ -6,8 +6,8 @@ import pandas as pd
 from pydantic import BaseModel, computed_field
 
 from thesischeck import store
-from thesischeck.companies import LoadResult, NotLoaded
-from thesischeck.fetch import Client
+from thesischeck.companies import ITEM_ERRORS, LoadResult, NotLoaded, clean_ticker, name_error
+from thesischeck.fetch import Client, OfflineMiss
 
 DDL = """
 CREATE TABLE IF NOT EXISTS prices (
@@ -64,6 +64,14 @@ class Split(BaseModel):
     ratio: float
 
 
+class DownloadError(RuntimeError):
+    """The price download failed."""
+
+    def __init__(self, ticker: str, error: Exception) -> None:
+        super().__init__(f"price download failed for {ticker}: {type(error).__name__}: {error}")
+        self.ticker = ticker
+
+
 def load(
     con: duckdb.DuckDBPyConnection,
     client: Client,
@@ -77,9 +85,11 @@ def load(
     Return one `LoadResult` per ticker. A ticker with data fresher than `max_age` is skipped.
     The download starts at `start` (default: `client.cfg.prices.start`) or at the
     oldest stored bar, whichever is earlier. So a new split rewrites every stored bar.
+    A ticker whose download fails gets the warning `error:<reason>` and adds no rows.
+    The load goes on with the next ticker.
     """
     first = start if start is not None else client.cfg.prices.start
-    return [_load_ticker(con, client, ticker.upper(), first, max_age) for ticker in tickers]
+    return [_load_ticker(con, client, clean_ticker(ticker), first, max_age) for ticker in tickers]
 
 
 def _load_ticker(
@@ -99,10 +109,13 @@ def _load_ticker(
         dropped={},
         latest_known_at=latest,
     )
-    if max_age is not None and _is_fresh(con, ticker, max_age):
+    if max_age is not None and _is_fresh(con, client, ticker, max_age):
         return result.model_copy(update={"skipped": True})
 
-    frame = _fetch(client, ticker, min(start, oldest) if oldest else start)
+    try:
+        frame = _fetch(client, ticker, min(start, oldest) if oldest else start)
+    except (*ITEM_ERRORS, DownloadError) as error:
+        return result.model_copy(update={"warnings": [name_error(error)]})
     if frame.empty:
         return result.model_copy(update={"warnings": ["no_data"]})
 
@@ -110,11 +123,10 @@ def _load_ticker(
     bars, missing = _to_bars(ticker, frame, splits)
     known = {split.date for split in get_splits(con, ticker)}
     rewrite = rows_before > 0 and any(split.date not in known for split in splits)
-    rows_added = _write(con, ticker, bars, splits, rewrite=rewrite)
+    dropped = {"missing": missing} if missing else {}
+    rows_added = _write(con, client, ticker, bars, splits, rewrite=rewrite, dropped=dropped)
 
     rows_total, _, latest = _count_bars(con, ticker)
-    dropped = {"missing": missing} if missing else {}
-    _write_load(con, ticker, rows_total, dropped)
     return result.model_copy(
         update={
             "rows_added": rows_added,
@@ -126,10 +138,21 @@ def _load_ticker(
 
 
 def _fetch(client: Client, ticker: str, start: dt.date) -> pd.DataFrame:
-    # yfinance hides the HTTP status and the response size. 0 marks an unknown value.
+    """Return the source frame. Raise `OfflineMiss` in offline mode, `DownloadError` on failure.
+
+    yfinance hides the HTTP status and the response size. So the log row has status 200
+    when the frame has rows, else 0, and its size is always 0.
+    """
+    if client.cfg.fetch.offline:
+        raise OfflineMiss(f"https://{SOURCE_HOST}/v8/finance/chart/{ticker}")
+    client.wait(SOURCE)
     status = 0
     try:
-        frame = _download(ticker, start)
+        try:
+            frame = _download(ticker, start)
+        except Exception as error:
+            # yfinance raises many error types, and none of them should stop the other tickers.
+            raise DownloadError(ticker, error) from error
         status = 0 if frame.empty else 200
         return frame
     finally:
@@ -193,40 +216,41 @@ def _to_bars(ticker: str, frame: pd.DataFrame, splits: list[Split]) -> tuple[pd.
 
 def _write(
     con: duckdb.DuckDBPyConnection,
+    client: Client,
     ticker: str,
     bars: pd.DataFrame,
     splits: list[Split],
     *,
     rewrite: bool,
+    dropped: dict[str, int],
 ) -> int:
-    """Upsert the bars and splits of one ticker. Return the count of new (ticker, date) rows.
+    """Upsert the bars and splits of one ticker and its `loads` row in one transaction.
 
+    Return the count of new (ticker, date) rows.
     With `rewrite`, delete the stored bars and splits of the ticker first.
     """
-    con.begin()
-    try:
+    with store.transaction(con):
         con.register("new_bars", bars)
-        added = con.execute(
-            "SELECT count(*) FROM new_bars n WHERE NOT EXISTS (SELECT 1 FROM prices p "
-            'WHERE p.ticker = n.ticker AND p."date" = CAST(n."date" AS DATE))'
-        ).fetchone()
-        if rewrite:
-            con.execute("DELETE FROM prices WHERE ticker = ?", [ticker])
-            con.execute("DELETE FROM splits WHERE ticker = ?", [ticker])
-        con.execute(
-            'INSERT OR REPLACE INTO prices SELECT ticker, CAST("date" AS DATE), '
-            "open, high, low, close, adj_close, volume FROM new_bars"
-        )
-        con.unregister("new_bars")
+        try:
+            added = con.execute(
+                "SELECT count(*) FROM new_bars n WHERE NOT EXISTS (SELECT 1 FROM prices p "
+                'WHERE p.ticker = n.ticker AND p."date" = CAST(n."date" AS DATE))'
+            ).fetchone()
+            if rewrite:
+                con.execute("DELETE FROM prices WHERE ticker = ?", [ticker])
+                con.execute("DELETE FROM splits WHERE ticker = ?", [ticker])
+            con.execute(
+                'INSERT OR REPLACE INTO prices SELECT ticker, CAST("date" AS DATE), '
+                "open, high, low, close, adj_close, volume FROM new_bars"
+            )
+        finally:
+            con.unregister("new_bars")
         if splits:
             con.executemany(
                 "INSERT OR REPLACE INTO splits VALUES (?, ?, ?)",
                 [[split.ticker, split.date, split.ratio] for split in splits],
             )
-        con.commit()
-    except Exception:
-        con.rollback()
-        raise
+        _write_load(con, client, ticker, _count_bars(con, ticker)[0], dropped)
     return added[0] if added else 0
 
 
@@ -239,25 +263,26 @@ def _count_bars(
     return (row[0], row[1], row[2]) if row else (0, None, None)
 
 
-def _is_fresh(con: duckdb.DuckDBPyConnection, ticker: str, max_age: dt.timedelta) -> bool:
+def _is_fresh(
+    con: duckdb.DuckDBPyConnection, client: Client, ticker: str, max_age: dt.timedelta
+) -> bool:
     row = con.execute(
         "SELECT loaded_at FROM loads WHERE source = 'prices' AND \"key\" = ?", [ticker]
     ).fetchone()
-    return row is not None and row[0] > _now() - max_age
+    return row is not None and row[0] > client.now() - max_age
 
 
 def _write_load(
-    con: duckdb.DuckDBPyConnection, ticker: str, rows_total: int, dropped: dict[str, int]
+    con: duckdb.DuckDBPyConnection,
+    client: Client,
+    ticker: str,
+    rows_total: int,
+    dropped: dict[str, int],
 ) -> None:
     con.execute(
         "INSERT OR REPLACE INTO loads VALUES ('prices', ?, ?, ?, ?)",
-        [ticker, _now(), rows_total, json.dumps(dropped)],
+        [ticker, client.now(), rows_total, json.dumps(dropped)],
     )
-
-
-def _now() -> dt.datetime:
-    """Return the current UTC time without a zone, the form of `loads.loaded_at`."""
-    return dt.datetime.now(dt.UTC).replace(tzinfo=None)
 
 
 def get_prices(
@@ -268,13 +293,16 @@ def get_prices(
     end: dt.date | None = None,
     as_of: dt.date | None = None,
 ) -> pd.DataFrame:
-    """Return the stored daily bars in date order, with one column per `PriceBar` field.
+    """Return the stored daily bars in date order.
 
     The columns are date, open, high, low, close, adj_close and volume. `date` holds
     `datetime.date` values. `start` and `end` are inclusive. A bar is visible when its date
     is on or before `as_of`. Raise `NotLoaded` if the store has no bar for the ticker.
+
+    `adj_close` is the value at download time, adjusted for the dividends known then.
+    It is not point in time, so do not use it in a backtest.
     """
-    ticker = ticker.upper()
+    ticker = clean_ticker(ticker)
     if _count_bars(con, ticker)[0] == 0:
         raise NotLoaded("prices", ticker)
     last = min((day for day in (end, as_of) if day is not None), default=dt.date.max)
@@ -294,20 +322,21 @@ def get_price(
 
     Raise `NotLoaded` if none exists.
     """
-    ticker = ticker.upper()
+    ticker = clean_ticker(ticker)
     rows = store.fetch_dicts(
         con,
         'SELECT * FROM prices WHERE ticker = ? AND "date" <= ? ORDER BY "date" DESC LIMIT 1',
         [ticker, as_of or dt.date.max],
     )
     if not rows:
-        raise NotLoaded("prices", ticker)
+        known_before = as_of is not None and _count_bars(con, ticker)[0] > 0
+        raise NotLoaded("prices", ticker, as_of if known_before else None)
     return PriceBar.model_validate(rows[0])
 
 
 def get_splits(con: duckdb.DuckDBPyConnection, ticker: str) -> list[Split]:
     """Return the stored splits in date order."""
     rows = store.fetch_dicts(
-        con, 'SELECT * FROM splits WHERE ticker = ? ORDER BY "date"', [ticker.upper()]
+        con, 'SELECT * FROM splits WHERE ticker = ? ORDER BY "date"', [clean_ticker(ticker)]
     )
     return [Split.model_validate(row) for row in rows]

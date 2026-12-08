@@ -7,7 +7,8 @@ import duckdb
 import pandas as pd
 from pydantic import BaseModel, computed_field
 
-from thesischeck.companies import LoadResult, NotLoaded
+from thesischeck import store
+from thesischeck.companies import ITEM_ERRORS, LoadResult, NotLoaded, name_error
 from thesischeck.config import ConfigError
 from thesischeck.fetch import Client
 
@@ -39,14 +40,25 @@ class MacroPoint(BaseModel):
 
 
 def parse_observations(body: bytes, scale: float, lag: dt.timedelta) -> tuple[list[tuple], int]:
-    """Return (date, value, known_at) rows and the number of dropped observations."""
+    """Return (date, value, known_at) rows and the number of unusable observations.
+
+    An observation without a finite value or a valid date is unusable.
+    Raise `ValueError` if the body is not a JSON object with an `observations` list.
+    """
+    try:
+        data = json.loads(body)
+    except ValueError:
+        raise ValueError("the body is not JSON, so it has no observations") from None
+    items = data.get("observations") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        raise ValueError("the body has no observations list")
     rows: list[tuple[dt.date, float, dt.date]] = []
     dropped = 0
-    for item in json.loads(body)["observations"]:
+    for item in items:
         try:
             value = float(item["value"]) * scale
             day = dt.date.fromisoformat(item["date"])
-        except ValueError:
+        except (KeyError, TypeError, ValueError):
             dropped += 1
             continue
         if not math.isfinite(value):
@@ -61,7 +73,9 @@ def count_rows(con: duckdb.DuckDBPyConnection, name: str) -> int:
     return row[0] if row else 0
 
 
-def is_fresh(con: duckdb.DuckDBPyConnection, name: str, max_age: dt.timedelta | None) -> bool:
+def is_fresh(
+    con: duckdb.DuckDBPyConnection, client: Client, name: str, max_age: dt.timedelta | None
+) -> bool:
     if max_age is None:
         return False
     row = con.execute(
@@ -69,7 +83,7 @@ def is_fresh(con: duckdb.DuckDBPyConnection, name: str, max_age: dt.timedelta | 
     ).fetchone()
     if row is None:
         return False
-    return dt.datetime.now(dt.UTC).replace(tzinfo=None) - row[0] < max_age
+    return client.now() - row[0] < max_age
 
 
 def load(
@@ -82,6 +96,8 @@ def load(
     """Fetch the named series, or every configured series if `names` is None, and store them.
 
     Return one `LoadResult` per series. A series loaded within `max_age` is skipped.
+    A series that fails with a `companies.ITEM_ERRORS` error gets the warning `error:<reason>`
+    and adds no rows. The load goes on with the next series.
     Raise `ConfigError` for a name that config does not map, or if the API key variable is unset.
     """
     fred = client.cfg.fred
@@ -90,37 +106,44 @@ def load(
         if name not in fred.series:
             raise ConfigError(f"No FRED series is configured for {name!r}. Add it to fred.series.")
     lag = dt.timedelta(days=fred.lag_days)
+    cache_age = dt.timedelta(days=1) if max_age is None else max_age
     results = []
     for name in names:
-        if is_fresh(con, name, max_age):
+        if is_fresh(con, client, name, max_age):
             results.append(read_load_result(con, name))
             continue
-        key = os.environ.get(fred.api_key_env)
-        if not key:
+        api_key = os.environ.get(fred.api_key_env)
+        if not api_key:
             raise ConfigError(f"The environment variable {fred.api_key_env} is not set.")
         series = fred.series[name]
-        response = client.get(
-            FRED_URL,
-            source=SOURCE,
-            params={"series_id": series.id, "api_key": key, "file_type": "json"},
-            secret_params=("api_key",),
-            max_age=max_age,
-        )
+        try:
+            response = client.get(
+                FRED_URL,
+                source=SOURCE,
+                params={"series_id": series.id, "api_key": api_key, "file_type": "json"},
+                secret_params=("api_key",),
+                max_age=cache_age,
+                validate=lambda body: parse_observations(body, 1, lag),
+            )
+        except ITEM_ERRORS as error:
+            results.append(read_load_result(con, name, skipped=False, warning=name_error(error)))
+            continue
         rows, missing = parse_observations(response.content, series.scale, lag)
         before = count_rows(con, name)
-        if rows:
-            con.executemany(
-                'INSERT OR REPLACE INTO macro (name, series_id, "date", "value", known_at) '
-                "VALUES (?, ?, ?, ?, ?)",
-                [(name, series.id, day, value, known_at) for day, value, known_at in rows],
+        dropped = {"missing": missing} if missing else {}
+        with store.transaction(con):
+            if rows:
+                con.executemany(
+                    'INSERT OR REPLACE INTO macro (name, series_id, "date", "value", known_at) '
+                    "VALUES (?, ?, ?, ?, ?)",
+                    [(name, series.id, day, value, known_at) for day, value, known_at in rows],
+                )
+            con.execute(
+                'INSERT OR REPLACE INTO loads (source, "key", loaded_at, rows_total, dropped) '
+                "VALUES ('macro', ?, ?, ?, ?)",
+                [name, client.now(), count_rows(con, name), json.dumps(dropped)],
             )
         total = count_rows(con, name)
-        dropped = {"missing": missing} if missing else {}
-        con.execute(
-            'INSERT OR REPLACE INTO loads (source, "key", loaded_at, rows_total, dropped) '
-            "VALUES ('macro', ?, ?, ?, ?)",
-            [name, dt.datetime.now(dt.UTC).replace(tzinfo=None), total, json.dumps(dropped)],
-        )
         results.append(
             read_load_result(con, name, skipped=False, rows_added=total - before, dropped=dropped)
         )
@@ -134,6 +157,7 @@ def read_load_result(
     skipped: bool = True,
     rows_added: int = 0,
     dropped: dict[str, int] | None = None,
+    warning: str | None = None,
 ) -> LoadResult:
     row = con.execute("SELECT count(*), max(known_at) FROM macro WHERE name = ?", [name]).fetchone()
     total, latest = row if row else (0, None)
@@ -145,6 +169,7 @@ def read_load_result(
         rows_total=total,
         dropped=dropped or {},
         latest_known_at=latest,
+        warnings=[] if warning is None else [warning],
     )
 
 
@@ -159,7 +184,8 @@ def get_series(
     """Return the points of one series in date order, with the columns `date, value, known_at`.
 
     With `as_of`, keep only points whose `known_at` is on or before it.
-    Raise `NotLoaded` if none exist.
+    Raise `NotLoaded` if the store has no point of the series. A loaded series gives an
+    empty frame when no point is in the range.
     """
     where = ["name = ?"]
     args: list[object] = [name]
@@ -173,7 +199,7 @@ def get_series(
         + ' ORDER BY "date"',
         args,
     ).fetchall()
-    if not rows:
+    if not rows and count_rows(con, name) == 0:
         raise NotLoaded("macro", name)
     return pd.DataFrame(rows, columns=["date", "value", "known_at"])
 
@@ -185,5 +211,8 @@ def get_value(
 
     Raise `NotLoaded` if none exists.
     """
-    row = get_series(con, name, as_of=as_of).iloc[-1]
+    frame = get_series(con, name, as_of=as_of)
+    if frame.empty:
+        raise NotLoaded("macro", name, as_of)
+    row = frame.iloc[-1]
     return MacroPoint(name=name, date=row["date"], value=row["value"], known_at=row["known_at"])

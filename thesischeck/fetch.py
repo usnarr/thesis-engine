@@ -10,7 +10,7 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import duckdb
 import httpx
@@ -31,6 +31,8 @@ CREATE TABLE IF NOT EXISTS outbound (
 """
 
 SCHEMES = ("http", "https")
+REDIRECTS = (301, 302, 303, 307, 308)
+CREDENTIAL_HEADERS = ("authorization", "cookie")
 BACKOFF_S = 1.0
 MAX_WAIT_S = 60.0
 
@@ -39,7 +41,9 @@ class OfflineMiss(LookupError):
     """The offline cache has no entry for the request."""
 
     def __init__(self, url: str) -> None:
-        super().__init__(f"offline and not cached: {url}")
+        super().__init__(
+            f"offline and not cached: {url}. Set fetch.offline = false in the config to fetch it."
+        )
         self.url = url
 
 
@@ -52,7 +56,7 @@ class NotFound(LookupError):
 
 
 class Refused(RuntimeError):
-    """The request was refused, by the server or by the client policy."""
+    """The request was refused, by the server, by the network or by the client policy."""
 
     def __init__(self, url: str, reason: str) -> None:
         super().__init__(f"refused {url}: {reason}")
@@ -63,8 +67,20 @@ class Refused(RuntimeError):
 class TooLarge(RuntimeError):
     """The response body exceeds the size limit."""
 
-    def __init__(self, url: str) -> None:
-        super().__init__(f"response too large: {url}")
+    def __init__(self, url: str, limit: int | None = None) -> None:
+        size = "the size limit" if limit is None else f"{limit} bytes"
+        super().__init__(f"response larger than {size}: {url}. Raise max_bytes to accept it.")
+        self.url = url
+        self.limit = limit
+
+
+class BadBody(RuntimeError):
+    """The caller cannot use the body. A fetched body that fails is not cached."""
+
+    def __init__(
+        self, url: str, next_step: str = "It is not cached, so the next call fetches it again."
+    ) -> None:
+        super().__init__(f"the body of {url} does not parse. {next_step}")
         self.url = url
 
 
@@ -74,6 +90,14 @@ class Response(BaseModel):
     url: str
     headers: dict[str, str]
     cache_hit: bool
+
+
+class Hop(NamedTuple):
+    """The answer to one request of a redirect chain. `body` is empty unless the status is 2xx."""
+
+    status: int
+    headers: httpx.Headers
+    body: bytes
 
 
 def resolve_host(host: str) -> list[str]:
@@ -114,6 +138,8 @@ def is_public(address: str) -> bool:
 
 
 def redact(url: httpx.URL, names: Sequence[str]) -> httpx.URL:
+    """Return `url` without its user info and without the query params in `names`."""
+    url = url.copy_with(username=None, password=None)
     for name in names:
         url = url.copy_remove_param(name)
     return url
@@ -146,8 +172,10 @@ def is_retryable(status: int) -> bool:
 
 
 def check_scheme(url: httpx.URL, shown: str) -> None:
-    if url.scheme not in SCHEMES or not url.host:
-        raise Refused(shown, f"scheme {url.scheme!r} or host not allowed")
+    if url.scheme not in SCHEMES:
+        raise Refused(shown, f"scheme {url.scheme!r} is not allowed. Use http or https.")
+    if not url.host:
+        raise Refused(shown, "the URL has no host")
 
 
 def read_body(response: httpx.Response, shown: str, max_bytes: int | None) -> bytes:
@@ -155,13 +183,13 @@ def read_body(response: httpx.Response, shown: str, max_bytes: int | None) -> by
         return response.read()
     length = response.headers.get("content-length", "")
     if length.isdigit() and int(length) > max_bytes:
-        raise TooLarge(shown)
+        raise TooLarge(shown, max_bytes)
     chunks: list[bytes] = []
     total = 0
     for chunk in response.iter_bytes():
         total += len(chunk)
         if total > max_bytes:
-            raise TooLarge(shown)
+            raise TooLarge(shown, max_bytes)
         chunks.append(chunk)
     return b"".join(chunks)
 
@@ -173,11 +201,11 @@ def write_atomic(path: Path, data: bytes) -> None:
 
 
 class Client(httpx.Client):
-    """The client that `connect` returns. It caches, logs and guards every call.
+    """The client that `connect` returns. It caches, retries, rate-limits and logs every call.
 
-    `clock` and `sleep` drive the rate limit and the retry waits. `resolve` maps a host name
-    to its addresses for the public-host guard. `now` dates cache entries and log rows.
-    Tests replace them with fakes.
+    `public_only` on a call adds the public-host guard. `clock` and `sleep` drive the rate
+    limit and the retry waits. `resolve` maps a host name to its addresses for the guard.
+    `now` dates cache entries and log rows. Tests replace them with fakes.
     """
 
     def __init__(
@@ -213,15 +241,27 @@ class Client(httpx.Client):
         public_only: bool = False,
         max_redirects: int = 5,
         max_bytes: int | None = None,
+        secret_headers: Sequence[str] = (),
+        validate: Callable[[bytes], object] | None = None,
     ) -> Response:
-        """Return the response body of a 2xx answer, from the cache when it is fresh enough.
+        """Return the `Response` of a 2xx answer, from the cache when it is fresh enough.
 
-        `max_age=None` means a cache entry never expires. Raises `NotFound` on 404, `Refused`
-        on another error status after the retries or on a guard failure, `TooLarge` above
-        `max_bytes` and `OfflineMiss` on a cache miss in offline mode. A name in
-        `secret_params` is sent, but it is in no cache key, no log row and no `Response.url`.
+        `max_age=None` means a cache entry never expires. A name in `secret_params` or
+        `secret_headers` is sent, but it is in no cache key, no log row and no `Response.url`.
+        A cross-origin redirect drops the secret headers, `Authorization` and `Cookie`.
+        `validate` gets a fetched 2xx body and raises `ValueError` if the caller cannot use it.
+
+        Raises:
+        - `NotFound` on 404.
+        - `Refused` on another error status after the retries, on a network error after
+          the retries, or on a guard failure.
+        - `TooLarge` when the body, fetched or cached, is above `max_bytes`.
+        - `BadBody` when `validate` raises. The body is not cached.
+        - `OfflineMiss` on a cache miss in offline mode.
+        - `ConfigError` on a cache miss for `source="edgar"` without `edgar.user_agent`.
         """
         target = httpx.URL(url).copy_merge_params(dict(params or {}))
+        secret = {name.lower() for name in secret_headers}
         return self._call(
             "GET",
             target,
@@ -230,11 +270,12 @@ class Client(httpx.Client):
             content=None,
             key=make_key("GET", redact(target, secret_params)),
             secret_params=secret_params,
-            secret_headers=(),
+            secret_headers=secret,
             max_age=max_age,
             public_only=public_only,
             max_redirects=max_redirects,
             max_bytes=max_bytes,
+            validate=validate,
         )
 
     def post(  # pyright: ignore[reportIncompatibleMethodOverride]
@@ -263,11 +304,12 @@ class Client(httpx.Client):
             content=content,
             key=make_key("POST", target, body=content, headers=shown_headers),
             secret_params=(),
-            secret_headers=secret_headers,
+            secret_headers=secret,
             max_age=max_age,
             public_only=False,
             max_redirects=5,
             max_bytes=None,
+            validate=None,
         )
 
     def log(
@@ -283,11 +325,26 @@ class Client(httpx.Client):
         """Write one `outbound` row. Without a store connection, do nothing."""
         if self._con is None:
             return
-        called_at = self._now().astimezone(UTC).replace(tzinfo=None)
         self._con.execute(
             "INSERT INTO outbound VALUES (?, ?, ?, ?, ?, ?, ?)",
-            [called_at, source, host, path, status, size, cache_hit],
+            [self.now(), source, host, path, status, size, cache_hit],
         )
+
+    def now(self) -> datetime:
+        """Return the current UTC time without a zone, the form of a store `TIMESTAMP`."""
+        return self._now().astimezone(UTC).replace(tzinfo=None)
+
+    def wait(self, source: str) -> None:
+        """Block until `source` may start its next request under its rate limit."""
+        rate = self.cfg.edgar.rate_per_s if source == "edgar" else self.cfg.fetch.rate_per_s
+        if rate <= 0:
+            return
+        with self._lock:
+            now = self._clock()
+            start = max(now, self._next_start.get(source, now))
+            self._next_start[source] = start + 1 / rate
+        if start > now:
+            self._sleep(start - now)
 
     def _call(
         self,
@@ -299,16 +356,19 @@ class Client(httpx.Client):
         content: bytes | None,
         key: str,
         secret_params: Sequence[str],
-        secret_headers: Sequence[str],
+        secret_headers: set[str],
         max_age: timedelta | None,
         public_only: bool,
         max_redirects: int,
         max_bytes: int | None,
+        validate: Callable[[bytes], object] | None,
     ) -> Response:
         shown = str(redact(target, secret_params))
         check_scheme(target, shown)
         cached = self._read_cache(key, max_age, public_only)
         if cached is not None:
+            if max_bytes is not None and len(cached.content) > max_bytes:
+                raise TooLarge(shown, max_bytes)
             self.log(
                 source=source,
                 host=target.host,
@@ -320,41 +380,34 @@ class Client(httpx.Client):
             return cached
         if self.cfg.fetch.offline:
             raise OfflineMiss(shown)
+        dropped = {*CREDENTIAL_HEADERS, *secret_headers}
         if source == "edgar":
+            # The agent names a person for the SEC. Another host must not see it.
             headers = {**headers, "User-Agent": self._get_edgar_agent()}
+            dropped.add("user-agent")
 
-        statuses: list[int] = []
-        size = 0
-        try:
-            final, status, body, response_headers = self._follow(
-                method,
-                target,
-                source=source,
-                headers=headers,
-                content=content,
-                secret_headers=secret_headers,
-                shown=shown,
-                public_only=public_only,
-                max_redirects=max_redirects,
-                max_bytes=max_bytes,
-                statuses=statuses,
-            )
-            size = len(body)
-        finally:
-            if statuses:
-                self.log(
-                    source=source,
-                    host=target.host,
-                    path=target.path,
-                    status=statuses[-1],
-                    size=size,
-                    cache_hit=False,
-                )
+        final, hop = self._follow(
+            method,
+            target,
+            source=source,
+            headers=headers,
+            content=content,
+            dropped=dropped,
+            shown=shown,
+            public_only=public_only,
+            max_redirects=max_redirects,
+            max_bytes=max_bytes,
+        )
+        if validate is not None:
+            try:
+                validate(hop.body)
+            except ValueError:
+                raise BadBody(shown) from None
         response = Response(
-            status=status,
-            content=body,
+            status=hop.status,
+            content=hop.body,
             url=str(redact(final, secret_params)),
-            headers=response_headers,
+            headers=dict(hop.headers),
             cache_hit=False,
         )
         self._write_cache(key, response, public_only)
@@ -368,16 +421,14 @@ class Client(httpx.Client):
         source: str,
         headers: dict[str, str],
         content: bytes | None,
-        secret_headers: Sequence[str],
+        dropped: set[str],
         shown: str,
         public_only: bool,
         max_redirects: int,
         max_bytes: int | None,
-        statuses: list[int],
-    ) -> tuple[httpx.URL, int, bytes, dict[str, str]]:
-        dropped = {"authorization", "cookie", *(name.lower() for name in secret_headers)}
+    ) -> tuple[httpx.URL, Hop]:
         for _ in range(max_redirects + 1):
-            response = self._send(
+            hop = self._send(
                 method,
                 url,
                 source=source,
@@ -385,26 +436,18 @@ class Client(httpx.Client):
                 content=content,
                 shown=shown,
                 public_only=public_only,
-                statuses=statuses,
+                max_bytes=max_bytes,
             )
-            try:
-                status = response.status_code
-                if not response.has_redirect_location:
-                    if status == 404:
-                        raise NotFound(shown)
-                    if not 200 <= status < 300:
-                        raise Refused(shown, f"status {status}")
-                    return (
-                        url,
-                        status,
-                        read_body(response, shown, max_bytes),
-                        dict(response.headers),
-                    )
-                next_url = url.join(response.headers["location"])
-            finally:
-                response.close()
+            location = hop.headers.get("location")
+            if hop.status not in REDIRECTS or location is None:
+                if hop.status == 404:
+                    raise NotFound(shown)
+                if not 200 <= hop.status < 300:
+                    raise Refused(shown, f"status {hop.status}")
+                return url, hop
+            next_url = url.join(location)
             check_scheme(next_url, shown)
-            if status == 303 or (status in (301, 302) and method == "POST"):
+            if hop.status == 303 or (hop.status in (301, 302) and method == "POST"):
                 method, content = "GET", None
             if (next_url.scheme, next_url.host, next_url.port) != (url.scheme, url.host, url.port):
                 headers = {k: v for k, v in headers.items() if k.lower() not in dropped}
@@ -421,8 +464,9 @@ class Client(httpx.Client):
         content: bytes | None,
         shown: str,
         public_only: bool,
-        statuses: list[int],
-    ) -> httpx.Response:
+        max_bytes: int | None,
+    ) -> Hop:
+        """Send one hop with its retries and write its `outbound` row. Status 0 is no answer."""
         target = url
         extensions: dict[str, Any] = {}
         if public_only:
@@ -433,27 +477,45 @@ class Client(httpx.Client):
             headers = {**headers, "Host": url.netloc.decode("ascii"), "Connection": "close"}
             extensions["sni_hostname"] = url.raw_host.decode("ascii")
         retries = self.cfg.fetch.retries
-        attempt = 0
-        while True:
-            self._wait(source)
-            request = self.build_request(
-                method, target, headers=headers, content=content, extensions=extensions
+        status = size = 0
+        failure = None
+        try:
+            for attempt in range(retries + 1):
+                self.wait(source)
+                request = self.build_request(
+                    method, target, headers=headers, content=content, extensions=extensions
+                )
+                try:
+                    response = self.send(request, stream=True, follow_redirects=False)
+                    try:
+                        status = response.status_code
+                        if attempt < retries and is_retryable(status):
+                            retry_after = response.headers.get("retry-after")
+                            self._sleep(get_delay(attempt, retry_after, self._now()))
+                            continue
+                        body = b""
+                        if 200 <= status < 300:
+                            body = read_body(response, shown, max_bytes)
+                        size = len(body)
+                        return Hop(status, response.headers, body)
+                    finally:
+                        response.close()
+                except httpx.TransportError as error:
+                    status, failure = 0, type(error).__name__
+                if attempt < retries:
+                    self._sleep(get_delay(attempt, None, self._now()))
+            # Raised outside the except block, so the error keeps no link to the request URL,
+            # which holds the secret params.
+            raise Refused(shown, f"network error: {failure}")
+        finally:
+            self.log(
+                source=source,
+                host=url.host,
+                path=url.path,
+                status=status,
+                size=size,
+                cache_hit=False,
             )
-            try:
-                response = self.send(request, stream=True, follow_redirects=False)
-            except (httpx.TimeoutException, httpx.NetworkError):
-                if attempt >= retries:
-                    raise
-                self._sleep(get_delay(attempt, None, self._now()))
-                attempt += 1
-                continue
-            statuses.append(response.status_code)
-            if attempt >= retries or not is_retryable(response.status_code):
-                return response
-            retry_after = response.headers.get("retry-after")
-            response.close()
-            self._sleep(get_delay(attempt, retry_after, self._now()))
-            attempt += 1
 
     def _check_host(self, url: httpx.URL, shown: str) -> str:
         host = url.host
@@ -467,17 +529,6 @@ class Client(httpx.Client):
             if not is_public(address):
                 raise Refused(shown, f"{host} resolves to the non-public address {address}")
         return addresses[0]
-
-    def _wait(self, source: str) -> None:
-        rate = self.cfg.edgar.rate_per_s if source == "edgar" else self.cfg.fetch.rate_per_s
-        if rate <= 0:
-            return
-        with self._lock:
-            now = self._clock()
-            start = max(now, self._next_start.get(source, now))
-            self._next_start[source] = start + 1 / rate
-        if start > now:
-            self._sleep(start - now)
 
     def _get_edgar_agent(self) -> str:
         agent = (self.cfg.edgar.user_agent or "").strip()

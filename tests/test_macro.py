@@ -1,7 +1,8 @@
 import datetime as dt
-from pathlib import Path
+import json
 
 import duckdb
+import httpx
 import pytest
 from rows import read_fred_series
 from web import Web
@@ -11,7 +12,6 @@ from thesischeck.companies import LoadResult, NotLoaded
 from thesischeck.config import Config, ConfigError, Fred, FredSeries
 from thesischeck.fetch import Client
 
-FIXTURES = Path(__file__).parent / "fixtures" / "fred"
 FAKE_VALUE = "fake-secret-1234"
 SECRET_ENV = "TEST_FRED_SECRET"
 
@@ -137,8 +137,8 @@ def test_sends_key_but_keeps_it_out_of_log_and_cache_when_load_runs(
     assert [(row[1], row[3]) for row in outbound] == [("fred", "/fred/series/observations")]
     assert FAKE_VALUE not in repr(outbound)
     cached = [path for path in fake.cfg.cache_path.rglob("*") if path.is_file()]
-    assert cached
-    assert all(FAKE_VALUE not in path.name for path in cached)
+    [meta] = [path for path in cached if path.suffix == ".json"]
+    assert json.loads(meta.read_text())["url"] == f"{macro.FRED_URL}?series_id=DGS10&file_type=json"
     assert all(FAKE_VALUE.encode() not in path.read_bytes() for path in cached)
 
 
@@ -178,3 +178,114 @@ def test_load_skips_fetch_when_data_is_fresher_than_max_age(
     assert second.rows_total == 3
     assert second.latest_known_at == dt.date(2024, 6, 7)
     assert len(web.requests) == 1
+
+
+def add_observation(request: httpx.Request) -> bytes:
+    body = json.loads(read_fred_series(request))
+    body["observations"].append({"date": "2024-06-10", "value": "4.50"})
+    return json.dumps(body).encode()
+
+
+def test_load_fetches_again_when_page_changes_and_load_has_no_max_age(
+    con: duckdb.DuckDBPyConnection, fake: Client, web: Web
+):
+    run_load(con, fake, ["us10y"])
+    web.pages[macro.FRED_URL] = add_observation
+    web.pass_days(30)
+
+    [second] = run_load(con, fake, ["us10y"])
+
+    assert len(web.requests) == 2
+    assert second.rows_added == 1
+    assert second.rows_total == 4
+
+
+def test_load_fetches_again_when_stored_load_is_older_than_max_age(
+    con: duckdb.DuckDBPyConnection, fake: Client, web: Web
+):
+    run_load(con, fake, ["us10y"], max_age=dt.timedelta(days=1))
+    web.pages[macro.FRED_URL] = add_observation
+    web.pass_days(2)
+
+    [second] = run_load(con, fake, ["us10y"], max_age=dt.timedelta(days=1))
+
+    assert second.skipped is False
+    assert second.rows_added == 1
+    assert len(web.requests) == 2
+
+
+def fail_ten_year(request: httpx.Request) -> bytes | httpx.Response:
+    if request.url.params["series_id"] == "DGS10":
+        return httpx.Response(404)
+    return read_fred_series(request)
+
+
+def test_load_returns_error_and_loads_next_series_when_first_series_is_not_found(
+    con: duckdb.DuckDBPyConnection, fake: Client, web: Web
+):
+    web.pages[macro.FRED_URL] = fail_ten_year
+
+    failed, loaded = run_load(con, fake, ["us10y", "vix"])
+
+    assert (failed.key, failed.rows_added, failed.warnings) == ("us10y", 0, ["error:not_found"])
+    assert loaded.key == "vix"
+    assert loaded.rows_added > 0
+    assert loaded.warnings == []
+
+
+def test_load_returns_bad_body_and_caches_nothing_when_body_has_no_observations(
+    con: duckdb.DuckDBPyConnection, fake: Client, web: Web
+):
+    web.pages[macro.FRED_URL] = b'{"error_message": "Bad Request"}'
+
+    [result] = run_load(con, fake, ["us10y"])
+    run_load(con, fake, ["us10y"])
+
+    assert result.warnings == ["error:bad_body"]
+    assert len(web.requests) == 2
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        {"date": "2024-06-03", "value": None},
+        {"value": "4.41"},
+        {"date": None, "value": "4.41"},
+        {"date": "2024-06-03", "value": "NaN"},
+        {"date": "2024-06-03", "value": "inf"},
+        "not an object",
+    ],
+)
+def test_parse_counts_item_as_missing_when_item_is_unusable(item: object):
+    body = json.dumps({"observations": [item, {"date": "2024-06-04", "value": "4.0"}]})
+
+    rows, missing = macro.parse_observations(body.encode(), 1, dt.timedelta(0))
+
+    assert missing == 1
+    assert [row[0] for row in rows] == [dt.date(2024, 6, 4)]
+
+
+@pytest.mark.parametrize("body", [b"{}", b'{"observations": null}', b"[]", b"not json"])
+def test_parse_raises_value_error_when_body_has_no_observation_list(body: bytes):
+    with pytest.raises(ValueError, match="observation"):
+        macro.parse_observations(body, 1, dt.timedelta(0))
+
+
+def test_get_series_returns_empty_frame_when_range_of_loaded_series_has_no_points(
+    con: duckdb.DuckDBPyConnection, fake: Client
+):
+    run_load(con, fake, ["us10y"])
+
+    frame = macro.get_series(con, "us10y", start=dt.date(2030, 1, 1))
+
+    assert frame.empty
+    assert list(frame.columns) == ["date", "value", "known_at"]
+
+
+def test_get_value_says_nothing_is_known_when_as_of_is_before_first_point(
+    con: duckdb.DuckDBPyConnection, fake: Client
+):
+    run_load(con, fake, ["us10y"])
+
+    with pytest.raises(NotLoaded, match="nothing known on or before 2020-01-01"):
+        macro.get_value(con, "us10y", as_of=dt.date(2020, 1, 1))

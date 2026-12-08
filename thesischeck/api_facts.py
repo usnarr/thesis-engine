@@ -28,7 +28,7 @@ router = APIRouter()
 
 LoadSourceName = Literal["facts", "prices", "macro"]
 LOAD_ORDER: tuple[LoadSourceName, ...] = ("facts", "prices", "macro")
-FETCH_ERRORS = (fetch.OfflineMiss, fetch.NotFound, fetch.Refused, fetch.TooLarge)
+SOURCE_ERRORS = (fetch.OfflineMiss, fetch.NotFound, fetch.Refused, fetch.TooLarge, fetch.BadBody)
 NOT_FOUND: dict[int | str, dict[str, Any]] = {404: {"model": ErrorDetail}}
 
 
@@ -66,9 +66,7 @@ class LoadPage(BaseModel):
 def map_errors() -> Iterator[None]:
     try:
         yield
-    except NotLoaded as error:
-        raise HTTPException(status_code=404, detail="not loaded") from error
-    except (UnknownTicker, UnknownMetric) as error:
+    except (NotLoaded, UnknownTicker, UnknownMetric) as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
 
 
@@ -84,6 +82,8 @@ def load_sources(
     """Run the requested loads in the order facts, prices, macro and return their results.
 
     The macro load covers every configured series, whatever `tickers` holds.
+    A ticker or series that fails gets a result with an `error:` warning, and the loads go on.
+    Raise `ConfigError` for a wrong config.
     """
     names = list(tickers)
     results: list[LoadResult] = []
@@ -180,21 +180,16 @@ def list_coverage(con: Store, ticker: Annotated[list[str] | None, Query()] = Non
 
 @router.post(
     "/load",
-    responses={
-        404: {"model": ErrorDetail},
-        500: {"model": ErrorDetail},
-        502: {"model": ErrorDetail},
-    },
+    responses={500: {"model": ErrorDetail}, 502: {"model": ErrorDetail}},
 )
 def post_load(request: Request, body: LoadRequest, con: Store) -> LoadPage:
+    """Run the loads. A ticker or series that fails is an item with an `error:` warning."""
     max_age = None if body.max_age_days is None else dt.timedelta(days=body.max_age_days)
     try:
         with fetch.connect(request.app.state.config, con) as client:
             items = load_sources(con, client, body.tickers, body.sources, max_age=max_age)
-    except FETCH_ERRORS as error:
+    except SOURCE_ERRORS as error:
         raise HTTPException(status_code=502, detail=str(error)) from error
-    except (UnknownTicker, UnknownMetric) as error:
-        raise HTTPException(status_code=404, detail=str(error)) from error
     except ConfigError as error:
         detail = f"The server configuration is wrong. {error}"
         raise HTTPException(status_code=500, detail=detail) from error
