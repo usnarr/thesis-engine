@@ -7,10 +7,8 @@ import tomllib
 import types
 import typing
 from pathlib import Path
-from unittest.mock import MagicMock
 
 import duckdb
-import httpx
 import pytest
 from pydantic import BaseModel, ValidationError
 from typer.testing import CliRunner
@@ -277,65 +275,10 @@ def public_functions(module: types.ModuleType) -> list[tuple[str, types.Function
     ]
 
 
-def stub_cases() -> list[tuple[str, str]]:
-    cases = []
-    for module_name in FUNCTION_MODULES:
-        try:
-            funcs = public_functions(load(module_name))
-        except ImportError:
-            funcs = []
-        cases.extend((module_name, name) for name, _ in funcs) if funcs else cases.append(
-            (module_name, "")
-        )
-    return cases
-
-
-def call_stub(func: types.FunctionType, con, cfg, client):
-    named = {"con": con, "cfg": cfg, "config": cfg, "client": client}
-    args = []
-    kwargs = {}
-    for name, param in inspect.signature(func).parameters.items():
-        if param.default is not inspect.Parameter.empty or param.kind in (
-            param.VAR_POSITIONAL,
-            param.VAR_KEYWORD,
-        ):
-            continue
-        value = named.get(name, MagicMock())
-        if param.kind is param.KEYWORD_ONLY:
-            kwargs[name] = value
-        else:
-            args.append(value)
-    return func(*args, **kwargs)
-
-
 class TestStubs:
     @pytest.mark.parametrize("module_name", FUNCTION_MODULES)
     def test_module_has_public_functions(self, module_name: str):
         assert public_functions(load(module_name))
-
-    @pytest.mark.parametrize(("module_name", "name"), stub_cases())
-    def test_stub_raises_and_makes_no_transport_call(
-        self,
-        module_name: str,
-        name: str,
-        con: duckdb.DuckDBPyConnection,
-        cfg: Config,
-        monkeypatch: pytest.MonkeyPatch,
-    ):
-        calls: list[object] = []
-
-        def record(self, request, *args, **kwargs):
-            calls.append(request)
-            raise AssertionError("transport call")
-
-        monkeypatch.setattr(httpx.Client, "send", record)
-        monkeypatch.setattr(httpx.HTTPTransport, "handle_request", record)
-        func = getattr(load(module_name), name)
-
-        with pytest.raises(NotImplementedError):
-            call_stub(func, con, cfg, MagicMock())
-
-        assert calls == []
 
     def test_fetch_connect_takes_config_first(self):
         params = list(inspect.signature(load("fetch").connect).parameters)
@@ -350,11 +293,6 @@ class TestFixtures:
 
     def test_con_is_open_store(self, con: duckdb.DuckDBPyConnection):
         assert con.execute("select 1").fetchone() == (1,)
-
-    def test_client_fixture_is_defined(self, request: pytest.FixtureRequest):
-        # In T0 `fetch.connect` is a stub, so building the client raises NotImplementedError.
-        with pytest.raises(NotImplementedError):
-            request.getfixturevalue("client")
 
     def test_non_loopback_connection_still_fails(self):
         import socket
