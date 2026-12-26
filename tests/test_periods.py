@@ -2,13 +2,14 @@ import datetime as dt
 from typing import Any
 
 import pytest
-from rows import RESTATED, TEST_LINES, build_rows
+from pydantic import ValidationError
+from rows import RESTATED, TAGS, TEST_LINES, build_rows
 
 from thesischeck import periods
-from thesischeck.facts import NotLoaded, Value
+from thesischeck.facts import Kind, NotLoaded, Value
 
 D = dt.date
-KINDS = {
+KINDS: dict[str, Kind] = {
     "revenue": "flow",
     "cfo": "flow",
     "net_income": "flow",
@@ -28,7 +29,42 @@ def restate(rows: list[dict[str, Any]], value: float) -> list[dict[str, Any]]:
 
 def get_windows(rows: list[dict[str, Any]] | None = None) -> list[periods.Window]:
     rows = build_test_rows() if rows is None else rows
-    return periods.find_windows([periods.Row.model_validate(row) for row in rows])
+    return periods.find_windows(
+        [
+            periods.Row.model_validate(
+                {
+                    **row,
+                    "tag": TAGS[row["metric"]],
+                    "value": row["val"],
+                    "accession": row["accn"],
+                }
+            )
+            for row in rows
+        ]
+    )
+
+
+def make_row(
+    start: dt.date,
+    end: dt.date,
+    *,
+    fy: int,
+    filed: dt.date,
+    form: str = "10-K",
+    fp: str = "FY",
+) -> periods.Row:
+    return periods.Row(
+        tag=TAGS["revenue"],
+        unit="USD",
+        start=start,
+        end=end,
+        value=100.0,
+        accession=f"filed-{filed}",
+        form=form,
+        fp=fp,
+        fy=fy,
+        filed=filed,
+    )
 
 
 def make_fact_id(row: dict[str, Any]) -> str:
@@ -134,6 +170,19 @@ class TestLabel:
     def test_labels_q4_when_row_is_the_last_discrete_quarter(self):
         assert periods.label(D(2024, 11, 1), D(2025, 1, 31), get_windows()) == (2025, "Q4")
 
+    @pytest.mark.parametrize(
+        ("start", "end"),
+        [(D(2024, 8, 2), D(2024, 10, 31)), (D(2024, 8, 1), D(2024, 11, 2))],
+    )
+    def test_labels_q3_when_a_date_is_within_three_days_of_the_quarter(
+        self, start: dt.date, end: dt.date
+    ):
+        assert periods.label(start, end, get_windows()) == (2025, "Q3")
+
+    @pytest.mark.parametrize("end", [D(2024, 3, 22), D(2024, 6, 25), D(2024, 9, 20)])
+    def test_returns_none_when_year_to_date_row_ends_before_its_quarter_could(self, end: dt.date):
+        assert periods.label(D(2024, 2, 1), end, get_windows()) is None
+
     def test_labels_fy_when_instant_is_at_year_end(self):
         assert periods.label(None, D(2025, 1, 31), get_windows()) == (2025, "FY")
 
@@ -158,16 +207,7 @@ class TestLabel:
     ):
         start = D(2024, 9, 2)
         windows = periods.find_windows(
-            [
-                periods.Row(
-                    start=start,
-                    end=D(2025, 8, 31),
-                    form="10-K",
-                    fp="FY",
-                    fy=2025,
-                    filed=D(2025, 10, 10),
-                )
-            ]
+            [make_row(start, D(2025, 8, 31), fy=2025, filed=D(2025, 10, 10))]
         )
 
         assert (end - start).days + 1 == days
@@ -187,22 +227,8 @@ class TestFindWindows:
 
     def test_uses_offset_of_other_years_when_first_filing_is_a_later_comparative(self):
         rows = [
-            periods.Row(
-                start=D(2022, 2, 1),
-                end=D(2023, 1, 31),
-                form="10-K",
-                fp="FY",
-                fy=2024,
-                filed=D(2024, 3, 10),
-            ),
-            periods.Row(
-                start=D(2023, 2, 1),
-                end=D(2024, 1, 31),
-                form="10-K",
-                fp="FY",
-                fy=2024,
-                filed=D(2024, 3, 10),
-            ),
+            make_row(D(2022, 2, 1), D(2023, 1, 31), fy=2024, filed=D(2024, 3, 10)),
+            make_row(D(2023, 2, 1), D(2024, 1, 31), fy=2024, filed=D(2024, 3, 10)),
         ]
 
         windows = periods.find_windows(rows)
@@ -211,17 +237,57 @@ class TestFindWindows:
 
     def test_returns_empty_list_when_no_annual_row_exists(self):
         rows = [
-            periods.Row(
-                start=D(2024, 2, 1),
-                end=D(2024, 4, 30),
-                form="10-Q",
-                fp="Q1",
+            make_row(
+                D(2024, 2, 1),
+                D(2024, 4, 30),
                 fy=2025,
                 filed=D(2024, 5, 20),
+                form="10-Q",
+                fp="Q1",
             )
         ]
 
         assert periods.find_windows(rows) == []
+
+    def test_ignores_year_row_when_its_period_ends_after_its_filing_date(self):
+        rows = [
+            make_row(D(2024, 1, 1), D(2024, 12, 31), fy=2024, filed=D(2025, 2, 25)),
+            make_row(D(2025, 1, 1), D(2025, 12, 31), fy=2024, filed=D(2025, 2, 25)),
+        ]
+
+        windows = periods.find_windows(rows)
+
+        assert [(w.fiscal_year, w.end) for w in windows] == [(2024, D(2024, 12, 31)), (2025, None)]
+
+    def test_counts_from_nearest_trusted_year_when_52_week_years_end_near_january_1(self):
+        rows = [
+            make_row(D(2009, 1, 4), D(2010, 1, 2), fy=2010, filed=D(2011, 2, 25)),
+            make_row(D(2010, 1, 3), D(2011, 1, 1), fy=2010, filed=D(2011, 2, 25)),
+            make_row(D(2011, 1, 2), D(2011, 12, 31), fy=2011, filed=D(2012, 2, 25)),
+            make_row(D(2012, 1, 1), D(2012, 12, 29), fy=2012, filed=D(2013, 2, 25)),
+            make_row(D(2012, 12, 30), D(2013, 12, 28), fy=2013, filed=D(2014, 2, 25)),
+        ]
+
+        windows = periods.find_windows(rows)
+
+        assert [w.fiscal_year for w in windows] == [2009, 2010, 2011, 2012, 2013, 2014]
+
+    def test_finds_no_quarter_end_when_row_spans_51_days_from_year_start(self):
+        rows = [
+            make_row(D(2024, 1, 1), D(2024, 12, 31), fy=2024, filed=D(2025, 2, 25)),
+            make_row(D(2025, 1, 1), D(2025, 2, 20), fy=2024, filed=D(2025, 2, 25)),
+        ]
+
+        assert periods.find_windows(rows)[-1].quarter_ends == {}
+
+
+class TestRow:
+    @pytest.mark.parametrize("field", ["tag", "unit", "value", "accession"])
+    def test_raises_when_a_filed_field_is_absent(self, field: str):
+        row = make_row(D(2024, 1, 1), D(2024, 12, 31), fy=2024, filed=D(2025, 2, 25))
+
+        with pytest.raises(ValidationError, match=field):
+            periods.Row.model_validate(row.model_dump(exclude={field}))
 
 
 class TestDeriveQuarters:
@@ -336,9 +402,24 @@ class TestDeriveQuarters:
         assert "FY2025Q2" not in labels
         assert labels[-3:] == ["FY2025Q1", "FY2025Q3", "FY2025Q4"]
 
-    def test_raises_when_kind_is_unknown(self):
-        with pytest.raises(ValueError, match="unknown metric kind"):
-            periods.derive_quarters([], "ratio")
+    def test_leaves_quarter_out_when_year_to_date_value_is_none(self):
+        first, half = get_values("cfo", D(2024, 9, 1))
+        half = half.model_copy(update={"value": None, "ids": [], "known_at": None})
+
+        quarters = periods.derive_quarters([first, half], "flow")
+
+        assert [q.fiscal_label for q in quarters] == ["FY2025Q1"]
+
+    def test_warns_mixed_vintages_when_m9_is_restated_after_the_10k(self):
+        recast = RESTATED._replace(start="2024-02-01", end="2024-10-31", value=340.0)
+        rows = [*build_test_rows(), *build_rows([recast])]
+
+        before = find_quarter(get_quarters("revenue", ALL, rows), "FY2025Q4")
+        after = find_quarter(get_quarters("revenue", D(2025, 8, 20), rows), "FY2025Q4")
+
+        assert (before.value, before.warnings) == (150, [])
+        assert after.value == 160
+        assert "mixed_vintages" in after.warnings
 
     @pytest.mark.parametrize("newest_first", [False, True])
     def test_keeps_newest_value_when_one_fiscal_period_has_two_values(self, newest_first: bool):

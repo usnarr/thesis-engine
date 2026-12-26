@@ -1,37 +1,28 @@
 import datetime as dt
 import zipfile
-from collections.abc import Iterator
-from contextlib import contextmanager
 from pathlib import Path
 from typing import Annotated, get_args
 
-import duckdb
 import httpx
 import typer
 from rich.console import Console
 from rich.table import Table
 
-from thesischeck import api_facts, cli, facts, fetch, macro, prices, store
+from thesischeck import api_facts, cli, facts, fetch, macro, prices
 from thesischeck.api_facts import LoadSourceName
-from thesischeck.companies import LoadResult, NotLoaded, UnknownMetric, UnknownTicker
-from thesischeck.config import Config, ConfigError, load_config
+from thesischeck.companies import (
+    ITEM_ERRORS,
+    LoadResult,
+    NotLoaded,
+    UnknownMetric,
+    UnknownTicker,
+)
+from thesischeck.config import Config, ConfigError
 from thesischeck.facts import Freq, Line, Statements, Value
 
 app = typer.Typer(name=None)
 
-LOAD_ERRORS = (
-    ConfigError,
-    NotLoaded,
-    UnknownTicker,
-    UnknownMetric,
-    fetch.OfflineMiss,
-    fetch.NotFound,
-    fetch.Refused,
-    fetch.TooLarge,
-    fetch.BadBody,
-    zipfile.BadZipFile,
-)
-STORE_IN_USE = "the store is in use by another tc process"
+LOAD_ERRORS = (ConfigError, NotLoaded, UnknownMetric, *ITEM_ERRORS, zipfile.BadZipFile)
 TABLE_TITLES = (
     ("income", "Income statement"),
     ("cash_flow", "Cash flow statement"),
@@ -44,37 +35,6 @@ UNIVERSE_MAX_AGE = dt.timedelta(days=1)
 
 class LoadFailed(Exception):
     """A load failed. The message is one line for the user."""
-
-
-def print_error(message: str) -> None:
-    # A ticker, a series name or a path may hold text such as "[/red]", so markup stays off.
-    Console(stderr=True).print(message, style="red", markup=False, highlight=False)
-
-
-def read_config(path: Path | None) -> Config:
-    try:
-        return load_config(path)
-    except ConfigError as error:
-        print_error(str(error))
-        raise typer.Exit(code=2) from error
-
-
-def fail(message: str, code: int = 1) -> typer.Exit:
-    print_error(message)
-    return typer.Exit(code=code)
-
-
-@contextmanager
-def open_store(config: Config) -> Iterator[duckdb.DuckDBPyConnection]:
-    """Yield a connection to the store file. Raise `typer.Exit` if another process holds it."""
-    try:
-        con = store.connect(config.store_path)
-    except duckdb.IOException as error:
-        raise fail(STORE_IN_USE) from error
-    try:
-        yield con
-    finally:
-        con.close()
 
 
 def list_errors(results: list[LoadResult]) -> list[str]:
@@ -110,7 +70,7 @@ def load_through(
     if api is not None:
         return load_through_api(api, tickers, sources, max_age_days)
     max_age = None if max_age_days is None else dt.timedelta(days=max_age_days)
-    with open_store(config) as con:
+    with cli.open_store(config) as con:
         try:
             with fetch.connect(config, con) as client:
                 return api_facts.load_sources(
@@ -165,7 +125,7 @@ def format_load(result: LoadResult) -> str:
 def read_statements(
     config: Config, ticker: str, freq: Freq, n: int, as_of: dt.date | None
 ) -> Statements:
-    with open_store(config) as con:
+    with cli.open_store(config) as con:
         return facts.get_statements(con, ticker, freq=freq, as_of=as_of, n=n)
 
 
@@ -178,7 +138,11 @@ def format_cell(cell: Value, unit: str) -> str:
 
 
 def format_label(line: Line) -> str:
-    return line.label if line.unit == "USD" else f"{line.label} ({line.unit})"
+    if line.unit == "USD":
+        return line.label
+    if line.unit == "shares":
+        return f"{line.label} (millions)"
+    return f"{line.label} ({line.unit})"
 
 
 def build_table(title: str, lines: list[Line], statements: Statements) -> Table:
@@ -216,7 +180,7 @@ def load_command(
 
     Print one line per ticker or series. Exit 1 if any line has an `error:` warning.
     """
-    config = read_config(config_path)
+    config = cli.read_config(config_path)
     chosen: list[LoadSourceName] = [
         source
         for source, flag in zip(
@@ -230,7 +194,7 @@ def load_command(
             names += load_universe(config)
         results = load_through(config, names, chosen, bulk=bulk, max_age_days=max_age_days)
     except LoadFailed as error:
-        raise fail(str(error)) from error
+        raise cli.fail(str(error)) from error
     for result in results:
         typer.echo(format_load(result))
     if list_errors(results):
@@ -242,7 +206,7 @@ def load_universe(config: Config) -> list[str]:
 
     Raise `LoadFailed` with a one-line message. Raise `typer.Exit` if the store file is in use.
     """
-    with open_store(config) as con:
+    with cli.open_store(config) as con:
         try:
             with fetch.connect(config, con) as client:
                 facts.load_companies(con, client, max_age=UNIVERSE_MAX_AGE)
@@ -271,7 +235,7 @@ def facts_command(
         raise typer.BadParameter("Use --annual or --ttm, not both.")
     freq: Freq = "annual" if annual else "ttm" if ttm else "quarter"
     day = parse_day(as_of, "--as-of")
-    config = read_config(config_path)
+    config = cli.read_config(config_path)
     try:
         try:
             statements = read_statements(config, ticker, freq, n, day)
@@ -281,11 +245,11 @@ def facts_command(
                 raise LoadFailed(f"the facts load gave {', '.join(errors)}") from None
             statements = read_statements(config, ticker, freq, n, day)
     except UnknownTicker as error:
-        raise fail(str(error)) from error
+        raise cli.fail(str(error)) from error
     except LoadFailed as error:
-        raise fail(f"Cannot load {ticker}: {error}") from error
+        raise cli.fail(f"Cannot load {ticker}: {error}") from error
     except LOAD_ERRORS as error:
-        raise fail(f"Cannot show {ticker}: {error}") from error
+        raise cli.fail(f"Cannot show {ticker}: {error}") from error
     if as_json:
         typer.echo(statements.model_dump_json(indent=2))
         return
@@ -303,13 +267,13 @@ def prices_command(
 ) -> None:
     """Print the last daily bars and the splits."""
     first, last = parse_day(start, "--start"), parse_day(end, "--end")
-    config = read_config(config_path)
-    with open_store(config) as con:
+    config = cli.read_config(config_path)
+    with cli.open_store(config) as con:
         try:
             frame = prices.get_prices(con, ticker, start=first, end=last)
             splits = prices.get_splits(con, ticker)
         except LOAD_ERRORS as error:
-            raise fail(str(error)) from error
+            raise cli.fail(str(error)) from error
     bars = Table(title=f"Last bars  {ticker}")
     columns = list(frame.columns)
     for column in columns:
@@ -332,12 +296,12 @@ def macro_command(
     config_path: cli.ConfigOption = None,
 ) -> None:
     """Print the last values of a macro series."""
-    config = read_config(config_path)
-    with open_store(config) as con:
+    config = cli.read_config(config_path)
+    with cli.open_store(config) as con:
         try:
             frame = macro.get_series(con, name)
         except LOAD_ERRORS as error:
-            raise fail(str(error)) from error
+            raise cli.fail(str(error)) from error
     table = Table(title=f"Last values  {name}")
     for column in frame.columns:
         table.add_column(column, justify="left" if column != "value" else "right")
@@ -356,13 +320,13 @@ def coverage_command(
     Without tickers, load the companies first if the universe file or the SEC list changed.
     If a ticker or the universe cannot be loaded, print the message and exit 0.
     """
-    config = read_config(config_path)
+    config = cli.read_config(config_path)
     try:
         names = tickers or load_universe(config)
-        with open_store(config) as con:
+        with cli.open_store(config) as con:
             rows = facts.get_coverage(con, names)
     except (LoadFailed, *LOAD_ERRORS) as error:
-        print_error(str(error))
+        cli.print_error(str(error))
         return
     table = Table(title="Coverage")
     for column in ("Ticker", "Metric", "Periods", "First", "Last", "Tag", "Rank", "Status"):

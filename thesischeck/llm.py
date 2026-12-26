@@ -45,11 +45,15 @@ FAKE_PREFIX = "fake/"
 FAKE_NO_TOOLS = "fake/no-tools"
 FAKE_CLOUD_PREFIX = "fake/cloud-"
 LOCAL_PROVIDERS = frozenset({"ollama", "ollama_chat", "lm_studio", "llamafile"})
+# Ollama runs a model with one of these tag endings on its own servers.
+OLLAMA_CLOUD_TAGS = ("-cloud", ":cloud")
 FAKE_PRICE_IN = 1e-6
 FAKE_PRICE_OUT = 2e-6
 FAKE_EMBED_DIM = 8
 EMBED_ROLE = "embed"
 EMBED_PROMPT_VERSION = "none"
+# The exporter retries until its timeout, so this bounds the exit of a command without Phoenix.
+OTLP_TIMEOUT_S = 2.0
 
 
 class SchemaError(ValueError):
@@ -184,12 +188,15 @@ def get_model(config: Config, role: Role | Literal["embed"]) -> str:
     return config.models.embed if role == EMBED_ROLE else config.models.for_role(role)
 
 
-def is_local(config: Config, role: Role | Literal["embed"]) -> bool:
-    """Return True when the model of `role` runs on this machine."""
-    model = get_model(config, role)
+def is_local_model(model: str) -> bool:
     if model.startswith(FAKE_PREFIX):
         return not model.startswith(FAKE_CLOUD_PREFIX)
-    return model.split("/", 1)[0] in LOCAL_PROVIDERS
+    return model.split("/", 1)[0] in LOCAL_PROVIDERS and not model.endswith(OLLAMA_CLOUD_TAGS)
+
+
+def is_local(config: Config, role: Role | Literal["embed"]) -> bool:
+    """Return True when the model of `role` runs on this machine."""
+    return is_local_model(get_model(config, role))
 
 
 def check_private(config: Config, role: Role | Literal["embed"], private: bool) -> None:
@@ -200,12 +207,40 @@ def check_private(config: Config, role: Role | Literal["embed"], private: bool) 
         )
 
 
+def check_price(model: str) -> None:
+    """Raise ConfigError when `model` is remote and LiteLLM has no price for it."""
+    if model.startswith(FAKE_PREFIX) or is_local_model(model):
+        return
+    litellm = import_litellm()
+    try:
+        litellm.get_model_info(model)
+    except litellm.ModelNotMappedError as error:
+        raise ConfigError(
+            f"LiteLLM has no price for {model}, so its cost cannot be capped. Use another model."
+        ) from error
+
+
+def get_cost(model: str, response: Any) -> float:
+    """Return the cost of a LiteLLM response in USD. A local model costs 0."""
+    if is_local_model(model):
+        return 0.0
+    cost = response._hidden_params.get("response_cost")
+    if cost is None:
+        cost = import_litellm().completion_cost(completion_response=response)
+    return float(cost)
+
+
 def check_models(config: Config) -> None:
-    """Raise ConfigError when a role that runs tools has a model without tool calling."""
+    """Raise ConfigError when a model cannot do its role.
+
+    A role that runs tools needs tool calling, and a remote model needs a LiteLLM price.
+    """
     for role in TOOL_ROLES:
         model = config.models.for_role(role)
         if not supports_tools(model):
             raise ConfigError(f"The {role} role needs a model with tool calling. {model} has none.")
+    for model in config.models.model_dump().values():
+        check_price(model)
 
 
 def now() -> datetime:
@@ -238,7 +273,14 @@ def read_cache(cache_path: Path, key: str) -> dict[str, Any] | None:
 def write_cache(cache_path: Path, key: str, payload: dict[str, Any]) -> None:
     path = cache_file(cache_path, key)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload), encoding="utf-8")
+    temp = path.with_name(f"{key}.{uuid.uuid4().hex}.tmp")
+    temp.write_text(json.dumps(payload), encoding="utf-8")
+    # On Windows `replace` fails while a reader holds the target, and `rename` fails if the target
+    # exists. The key fixes the request, so the entry of the first writer stays.
+    try:
+        temp.rename(path)
+    except FileExistsError:
+        temp.unlink()
 
 
 def tool_spec(tool: Tool) -> dict[str, Any]:
@@ -259,12 +301,22 @@ def schema_instruction(schema: type[BaseModel]) -> str:
     )
 
 
+def describe_errors(error: ValidationError) -> str:
+    """Return one part per error, without the input value, because spans record the text."""
+    return "; ".join(
+        f"{'.'.join(str(key) for key in item['loc']) or '$'}: {item['msg']}"
+        for item in error.errors(include_input=False, include_url=False)
+    )
+
+
 def parse_reply[T: BaseModel](content: str, schema: type[T]) -> T:
     text = re.sub(r"^```(?:json)?\s*|\s*```$", "", content.strip())
     try:
         return schema.model_validate_json(text)
     except ValidationError as error:
-        raise SchemaError(f"Reply does not match {schema.__name__}: {error}") from error
+        raise SchemaError(
+            f"Reply does not match {schema.__name__}: {describe_errors(error)}"
+        ) from None
 
 
 def sample_value(schema: dict[str, Any], defs: dict[str, Any]) -> Any:
@@ -327,16 +379,17 @@ def complete_fake(
     )
 
 
-def complete_litellm(model: str, messages: list[dict[str, Any]], tools: list[Tool]) -> Reply:
-    litellm = import_litellm()
+def complete_litellm(
+    model: str, messages: list[dict[str, Any]], tools: list[Tool], timeout_s: float
+) -> Reply:
+    check_price(model)
     extra = {"tools": [tool_spec(tool) for tool in tools]} if tools else {}
-    response = litellm.completion(model=model, messages=messages, **extra)
+    response = import_litellm().completion(
+        model=model, messages=messages, timeout=timeout_s, **extra
+    )
     message = response.choices[0].message
     usage = response.usage
     details = getattr(usage, "prompt_tokens_details", None)
-    cost = response._hidden_params.get("response_cost")
-    if cost is None:
-        cost = litellm.completion_cost(completion_response=response)
     return Reply(
         content=message.content or "",
         tool_calls=[
@@ -346,7 +399,7 @@ def complete_litellm(model: str, messages: list[dict[str, Any]], tools: list[Too
         tokens_in=usage.prompt_tokens or 0,
         tokens_out=usage.completion_tokens or 0,
         tokens_cached=getattr(details, "cached_tokens", None) or 0,
-        cost_usd=float(cost or 0.0),
+        cost_usd=get_cost(model, response),
     )
 
 
@@ -367,13 +420,14 @@ def complete(
     messages: list[dict[str, Any]],
     tools: list[Tool],
     schema: type[BaseModel] | None,
+    timeout_s: float,
     script: FakeScript | None = None,
 ) -> Reply:
     if model.startswith(FAKE_PREFIX):
         if script is not None:
             return play_script(script, model, messages, tools)
         return complete_fake(model, messages, tools, schema)
-    return complete_litellm(model, messages, tools)
+    return complete_litellm(model, messages, tools, timeout_s)
 
 
 def span_ids(span: Span) -> tuple[str, str]:
@@ -451,7 +505,8 @@ def call_model(
         started = time.perf_counter()
         cached = read_cache(session.config.cache_path, key)
         if cached is None:
-            reply = complete(model, messages, tools, schema, session.script)
+            timeout_s = session.config.limits.timeout_s
+            reply = complete(model, messages, tools, schema, timeout_s, session.script)
         else:
             reply = Reply(content=cached["content"], tool_calls=cached["tool_calls"])
         duration_ms = round((time.perf_counter() - started) * 1000)
@@ -542,10 +597,12 @@ def call_tool(session: Session, tools: list[Tool], call: ToolCall) -> str:
             span.set_status(Status(StatusCode.ERROR, result))
         else:
             try:
-                result = tool.call(tool.args.model_validate_json(call.arguments))
+                args = tool.args.model_validate_json(call.arguments)
             except ValidationError as error:
-                result = f"Invalid arguments for {call.name}: {error}"
+                result = f"Invalid arguments for {call.name}: {describe_errors(error)}"
                 span.set_status(Status(StatusCode.ERROR, result))
+            else:
+                result = tool.call(args)
         duration_ms = round((time.perf_counter() - started) * 1000)
         span.set_attribute(
             Attr.METADATA, json.dumps({"duration_ms": duration_ms, "result_size": len(result)})
@@ -638,40 +695,52 @@ def fake_vector(text: str) -> list[float]:
     return [byte / 255 for byte in digest[:FAKE_EMBED_DIM]]
 
 
+def complete_embedding(
+    model: str, texts: list[str], timeout_s: float
+) -> tuple[list[list[float]], Reply]:
+    if model.startswith(FAKE_PREFIX):
+        tokens_in = sum(len(text) for text in texts) // 4 + 1
+        return [fake_vector(text) for text in texts], Reply(content="", tokens_in=tokens_in)
+    check_price(model)
+    response = import_litellm().embedding(model=model, input=texts, timeout=timeout_s)
+    reply = Reply(
+        content="",
+        tokens_in=response.usage.prompt_tokens or 0,
+        cost_usd=get_cost(model, response),
+    )
+    return [item["embedding"] for item in response.data], reply
+
+
 def embed(
     session: Session,
     texts: list[str],
     attrs: SpanAttrs | None = None,
     private: bool = False,
 ) -> list[list[float]]:
-    """Return one vector per text. Raise PrivacyError for a private call on a remote model."""
+    """Return one vector per text, in the order of `texts`. Only uncached texts go to the model.
+
+    Raise PrivacyError for a private call on a remote model.
+    """
     check_private(session.config, EMBED_ROLE, private)
     model = session.config.models.embed
-    key = cache_key(EMBED_ROLE, model, sha256(json.dumps(texts)), "none")
+    keys = {text: cache_key(EMBED_ROLE, model, sha256(json.dumps(text)), "none") for text in texts}
+    cache_path = session.config.cache_path
     attributes = {
         Attr.OPENINFERENCE_SPAN_KIND: SpanKind.EMBEDDING.value,
         Attr.EMBEDDING_MODEL_NAME: model,
     }
     with session.tracer.start_as_current_span("embed", attributes=attributes) as span:
         started = time.perf_counter()
-        cached = read_cache(session.config.cache_path, key)
+        entries = {text: read_cache(cache_path, key) for text, key in keys.items()}
+        vectors = {text: entry["vector"] for text, entry in entries.items() if entry is not None}
+        misses = [text for text in keys if text not in vectors]
         reply = Reply(content="")
-        if cached is not None:
-            vectors = cached["vectors"]
-        elif model.startswith(FAKE_PREFIX):
-            vectors = [fake_vector(text) for text in texts]
-            reply = Reply(content="", tokens_in=sum(len(text) for text in texts) // 4 + 1)
-        else:
-            litellm = import_litellm()
-            response = litellm.embedding(model=model, input=texts)
-            vectors = [item["embedding"] for item in response.data]
-            reply = Reply(
-                content="",
-                tokens_in=response.usage.prompt_tokens or 0,
-                cost_usd=float(response._hidden_params.get("response_cost") or 0.0),
-            )
-        if cached is None:
-            write_cache(session.config.cache_path, key, {"vectors": vectors})
+        if misses:
+            timeout_s = session.config.limits.timeout_s
+            fresh, reply = complete_embedding(model, misses, timeout_s)
+            for text, vector in zip(misses, fresh, strict=True):
+                write_cache(cache_path, keys[text], {"vector": vector})
+                vectors[text] = vector
         duration_ms = round((time.perf_counter() - started) * 1000)
         record_call(
             session,
@@ -680,11 +749,11 @@ def embed(
             model,
             EMBED_PROMPT_VERSION,
             reply,
-            cached is not None,
+            not misses,
             duration_ms,
             attrs,
         )
-    return vectors
+    return [vectors[text] for text in texts]
 
 
 def make_tracer_provider(config: Config, exporter: SpanExporter | None = None) -> TracerProvider:
@@ -695,7 +764,9 @@ def make_tracer_provider(config: Config, exporter: SpanExporter | None = None) -
     provider = TracerProvider(resource=resource)
     if exporter is None:
         provider.add_span_processor(
-            BatchSpanProcessor(OTLPSpanExporter(endpoint=config.otlp_endpoint))
+            BatchSpanProcessor(
+                OTLPSpanExporter(endpoint=config.otlp_endpoint, timeout=OTLP_TIMEOUT_S)
+            )
         )
     else:
         provider.add_span_processor(SimpleSpanProcessor(exporter))
@@ -756,8 +827,8 @@ def open_run(
             store.reopen_run(con, run_id, trace_id)
         try:
             yield Session(config=config, con=con, tracer=tracer, run_id=run_id)
-        except Exception as error:
-            store.finish_run(con, run_id, "failed", now(), error=str(error))
+        except BaseException as error:
+            store.finish_run(con, run_id, "failed", now(), error=str(error) or type(error).__name__)
             raise
         store.finish_run(con, run_id, "done", now())
 

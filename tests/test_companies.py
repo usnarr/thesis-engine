@@ -10,7 +10,7 @@ from web import Web
 from thesischeck import companies
 from thesischeck.companies import SEC_TICKERS_URL, NotLoaded, UnknownTicker
 from thesischeck.config import Config, Sectors
-from thesischeck.fetch import Client
+from thesischeck.fetch import BadBody, Client
 
 SEC_ROWS = [
     {"cik_str": 1045810, "ticker": "NVDA", "title": "NVIDIA CORP"},
@@ -19,7 +19,9 @@ SEC_ROWS = [
     {"cik_str": 1652044, "ticker": "GOOGL", "title": "Alphabet Inc."},
     {"cik_str": 111, "ticker": "ACMA", "title": "Acme Corp"},
     {"cik_str": 222, "ticker": "ACMB", "title": "ACME Holdings Inc"},
+    {"cik_str": 70858, "ticker": "BAC", "title": "BANK OF AMERICA CORP /DE/"},
 ]
+BAD_BODIES = [b'{"message": "Rate limited"}', b"{}", b"[]", b'"busy"', b"null", b"5", b"<html>"]
 
 
 def connect(web: Web, cfg: Config, rows: list[dict[str, Any]], etf: str = "XLK") -> Client:
@@ -115,6 +117,14 @@ class TestFindCompany:
 
     def test_returns_none_when_name_is_misspelled(self, con: duckdb.DuckDBPyConnection):
         assert companies.find_company(con, "Nvidea") is None
+
+    def test_finds_company_when_stored_name_ends_in_a_state_marker(
+        self, con: duckdb.DuckDBPyConnection
+    ):
+        company = companies.find_company(con, "Bank of America")
+
+        assert company is not None
+        assert company.ticker == "BAC"
 
     def test_finds_company_when_name_is_a_former_name_in_aliases(
         self, con: duckdb.DuckDBPyConnection
@@ -228,6 +238,42 @@ class TestLoad:
         assert not result.skipped
         assert web.list_urls() == [SEC_TICKERS_URL, SEC_TICKERS_URL]
 
+    def test_fetches_again_when_cached_response_is_older_than_max_age(
+        self, con: duckdb.DuckDBPyConnection, fake: Client, universe_file: Path, web: Web
+    ):
+        companies.load_companies(con, fake)
+        web.pass_days(0.5)
+        companies.load_companies(con, fake)
+        assert len(web.requests) == 1
+        web.pass_days(0.75)
+
+        result = companies.load_companies(con, fake, max_age=timedelta(days=1))
+
+        assert not result.skipped
+        assert len(web.requests) == 2
+
+    @pytest.mark.parametrize("body", BAD_BODIES)
+    def test_keeps_rows_and_caches_nothing_when_body_has_no_company(
+        self,
+        con: duckdb.DuckDBPyConnection,
+        fake: Client,
+        universe_file: Path,
+        web: Web,
+        body: bytes,
+    ):
+        companies.load_companies(con, fake)
+        good = web.pages[SEC_TICKERS_URL]
+        web.pages[SEC_TICKERS_URL] = body
+        web.pass_days(2)
+
+        with pytest.raises(BadBody):
+            companies.load_companies(con, fake)
+
+        assert companies.get_universe(con) == ["MSFT", "NVDA"]
+        web.pages[SEC_TICKERS_URL] = good
+        companies.load_companies(con, fake)
+        assert len(web.requests) == 3
+
     def test_updates_membership_from_cache_when_universe_changes_within_max_age(
         self, con: duckdb.DuckDBPyConnection, fake: Client, universe_file: Path, web: Web
     ):
@@ -267,6 +313,12 @@ class TestLoad:
         companies.load_companies(con, fake)
 
         assert web.requests[0].headers["User-Agent"] == fake.cfg.edgar.user_agent
+
+
+@pytest.mark.parametrize("body", BAD_BODIES)
+def test_parse_raises_value_error_when_body_has_no_company(body: bytes):
+    with pytest.raises(ValueError):
+        companies.parse_sec_rows(body, {})
 
 
 def test_takes_etf_from_latest_load_when_config_of_the_loads_differs(

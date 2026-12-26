@@ -24,6 +24,7 @@ from web import Web, get_facts_url, get_submissions_url
 
 from thesischeck import companies, facts, llm, macro, prices, store
 from thesischeck.config import Config, Models
+from thesischeck.demo import fake_models
 
 
 @pytest.fixture(autouse=True)
@@ -41,15 +42,7 @@ def no_network(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture
 def models() -> Models:
-    return Models(
-        parse="fake/parse",
-        extract="fake/extract",
-        research="fake/research",
-        write="fake/write",
-        chat="fake/chat",
-        judge="fake/judge",
-        embed="fake/embed",
-    )
+    return fake_models()
 
 
 @pytest.fixture
@@ -72,6 +65,22 @@ def provider(config: Config, exporter: InMemorySpanExporter) -> Iterator[TracerP
     provider = llm.make_tracer_provider(config, exporter)
     yield provider
     provider.shutdown()
+
+
+@pytest.fixture
+def memory_spans(monkeypatch: pytest.MonkeyPatch) -> InMemorySpanExporter:
+    exporter = InMemorySpanExporter()
+    make = llm.make_tracer_provider
+    monkeypatch.setattr(llm, "make_tracer_provider", lambda config, _=None: make(config, exporter))
+    return exporter
+
+
+@pytest.fixture
+def locked_store(monkeypatch: pytest.MonkeyPatch) -> None:
+    def connect(path: Path) -> duckdb.DuckDBPyConnection:
+        raise duckdb.IOException(f'IO Error: Could not set lock on file "{path}":\r\n\nin use')
+
+    monkeypatch.setattr(store, "connect", connect)
 
 
 @pytest.fixture

@@ -216,7 +216,7 @@ RECORDS: list[tuple[type[BaseModel], list[str]]] = [
     ),
     (prices.Split, ["ticker", "date", "ratio"]),
     (macro.MacroPoint, ["point_id", "name", "date", "value", "known_at"]),
-    (fetch.Response, ["status", "content", "url", "headers", "cache_hit"]),
+    (fetch.Response, ["status", "content", "url", "headers", "cache_hit", "fetched_at"]),
 ]
 
 
@@ -343,7 +343,7 @@ def test_tagmap_kind_allows_the_five_kinds():
         assert len(get_args(model.model_fields["kind"].annotation)) == 5
 
 
-def test_eval_fundamentals_reaches_the_generic_eval_command(tmp_path: Path):
+def test_eval_fundamentals_reaches_the_generic_eval_command(tmp_path: Path, memory_spans):
     path = tmp_path / "tc.toml"
     path.write_text(
         'store_path = "s.duckdb"\ncache_path = "c"\n[models]\n'
@@ -354,4 +354,5 @@ def test_eval_fundamentals_reaches_the_generic_eval_command(tmp_path: Path):
 
     result = CliRunner().invoke(cli.build_cli(), ["eval", "fundamentals", "--config", str(path)])
 
-    assert "No eval named fundamentals" in result.output
+    assert result.exception is None or isinstance(result.exception, SystemExit), result.exception
+    assert "fundamentals  none  prompt none" in result.output or "record.py" in result.output

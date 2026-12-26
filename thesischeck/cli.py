@@ -2,11 +2,14 @@ import json
 import os
 import subprocess
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from types import ModuleType
 from typing import Annotated
 from urllib.parse import urlparse
 
+import duckdb
 import httpx
 import typer
 from rich.console import Console
@@ -16,11 +19,49 @@ from thesischeck.config import Config, ConfigError, load_config
 
 HEALTH_TIMEOUT_S = 0.5
 CLIENT_TIMEOUT_S = 120.0
+STORE_IN_USE = "the store is in use by another tc process, or its file is damaged"
 
 ConfigOption = Annotated[
     Path | None,
     typer.Option("--config", help="Config file. Default: $THESISCHECK_CONFIG or thesischeck.toml."),
 ]
+
+
+def print_error(message: str) -> None:
+    # A ticker, a series name or a path may hold text such as "[/red]", so markup stays off.
+    Console(stderr=True).print(message, style="red", markup=False, highlight=False, soft_wrap=True)
+
+
+def fail(message: str, code: int = 1) -> typer.Exit:
+    print_error(message)
+    return typer.Exit(code=code)
+
+
+def read_config(path: Path | None) -> Config:
+    try:
+        return load_config(path)
+    except ConfigError as error:
+        raise fail(str(error), code=2) from error
+
+
+@contextmanager
+def report_store_error() -> Iterator[None]:
+    """Print one line and raise `typer.Exit` if the block cannot open the store file."""
+    try:
+        yield
+    except duckdb.IOException as error:
+        raise fail(f"{STORE_IN_USE}: {' '.join(str(error).split())}") from error
+
+
+@contextmanager
+def open_store(config: Config) -> Iterator[duckdb.DuckDBPyConnection]:
+    """Yield a connection to the store file. Raise `typer.Exit` if the file cannot be opened."""
+    with report_store_error():
+        con = store.connect(config.store_path)
+    try:
+        yield con
+    finally:
+        con.close()
 
 
 def phoenix_env(config: Config) -> dict[str, str]:
@@ -63,14 +104,6 @@ def list_app_modules() -> tuple[ModuleType, ...]:
 
 def build_cli() -> typer.Typer:
     app = typer.Typer(help="ThesisCheck engine.", no_args_is_help=True, add_completion=False)
-    console = Console()
-
-    def read_config(path: Path | None) -> Config:
-        try:
-            return load_config(path)
-        except ConfigError as error:
-            console.print(f"[red]{error}[/red]")
-            raise typer.Exit(code=2) from error
 
     @app.command("serve")
     def serve_command(config_path: ConfigOption = None) -> None:
@@ -79,9 +112,9 @@ def build_cli() -> typer.Typer:
         try:
             llm.check_models(config)
         except ConfigError as error:
-            console.print(f"[red]{error}[/red]")
-            raise typer.Exit(code=2) from error
-        serve.serve(config)
+            raise fail(str(error), code=2) from error
+        with report_store_error():
+            serve.serve(config)
 
     @app.command("demo")
     def demo_command(config_path: ConfigOption = None) -> None:
@@ -89,7 +122,8 @@ def build_cli() -> typer.Typer:
         config = read_config(config_path)
         client = get_client(config)
         if client is None:
-            run, via = demo.run_demo(config), "store"
+            with report_store_error():
+                run, via = demo.run_demo(config), "store"
         else:
             try:
                 response = client.post("/demo")
@@ -114,24 +148,25 @@ def build_cli() -> typer.Typer:
         """Run a named eval and write its eval_results rows."""
         config = read_config(config_path)
         try:
-            evals.load_eval(name)
+            module = evals.load_eval(name)
         except ValueError as error:
-            console.print(f"[red]{error}[/red]")
-            raise typer.Exit(code=2) from error
+            raise fail(str(error), code=2) from error
         provider = llm.make_tracer_provider(config)
-        con = store.connect(config.store_path)
         try:
-            tracer = provider.get_tracer("thesischeck")
-            with llm.open_run(config, con, tracer, kind="eval") as session:
-                results = evals.run_eval(session, name, model or [])
-            for result in results:
-                store.write_eval(con, result)
-                typer.echo(
-                    f"{result.eval}  {result.model}  prompt {result.prompt_version}  "
-                    f"score {result.score:.3f}  n {result.n}"
-                )
+            with open_store(config) as con:
+                tracer = provider.get_tracer("thesischeck")
+                try:
+                    with llm.open_run(config, con, tracer, kind="eval") as session:
+                        results = evals.run_eval(session, module, model or [])
+                except (evals.EvalError, ConfigError) as error:
+                    raise fail(str(error)) from error
+                for result in results:
+                    store.write_eval(con, result)
+                    typer.echo(
+                        f"{result.eval}  {result.model}  prompt {result.prompt_version}  "
+                        f"score {result.score:.3f}  n {result.n}"
+                    )
         finally:
-            con.close()
             provider.shutdown()
 
     @app.command("lock-prompts")
@@ -143,7 +178,7 @@ def build_cli() -> typer.Typer:
         """Add new prompt versions to prompts/prompts.lock. Fail on a changed text."""
         problems = llm.check_prompts() if check else llm.lock_prompts()
         for problem in problems:
-            console.print(f"[red]{problem}[/red]")
+            print_error(problem)
         raise typer.Exit(code=1 if problems else 0)
 
     @app.command("openapi")

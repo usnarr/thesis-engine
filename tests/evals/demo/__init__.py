@@ -13,6 +13,7 @@ def run(session: llm.Session, models: list[str]) -> list[store.EvalResult]:
     dataset = yaml.safe_load(DATASET.read_text(encoding="utf-8"))
     prompt = llm.load_prompt("demo_parse")
     cases = dataset["cases"]
+    commit = evals.get_commit()
     results = []
     for model in models or DEFAULT_MODELS:
         config = session.config.model_copy(
@@ -31,7 +32,7 @@ def run(session: llm.Session, models: list[str]) -> list[store.EvalResult]:
                 model=model,
                 prompt_version=prompt.version,
                 dataset_version=str(dataset["version"]),
-                git_commit=evals.get_commit(),
+                git_commit=commit,
                 score=passed / len(cases),
                 n=len(cases),
                 metrics={"passed": passed},

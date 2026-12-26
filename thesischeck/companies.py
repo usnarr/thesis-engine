@@ -45,15 +45,17 @@ LoadSource = Literal["facts", "prices", "macro", "companies"]
 class NotLoaded(LookupError):
     """The store holds no data for `source` and `key`, or none known on or before `as_of`.
 
-    Without `as_of`, the message names the load to run.
+    The message gives `reason` if one is passed. Else it names the load to run, or `as_of`.
     """
 
-    def __init__(self, source: str, key: str, as_of: dt.date | None = None) -> None:
-        if as_of is None:
-            message = f"no {source} data for {key}: run the {source} load first"
-        else:
-            message = f"no {source} data for {key}: nothing known on or before {as_of.isoformat()}"
-        super().__init__(message)
+    def __init__(
+        self, source: str, key: str, as_of: dt.date | None = None, *, reason: str | None = None
+    ) -> None:
+        if reason is None and as_of is None:
+            reason = f"run the {source} load first"
+        elif reason is None and as_of is not None:
+            reason = f"nothing known on or before {as_of.isoformat()}"
+        super().__init__(f"no {source} data for {key}: {reason}")
         self.source = source
         self.key = key
         self.as_of = as_of
@@ -132,8 +134,12 @@ def name_error(error: Exception) -> str:
 
 
 def normalize_name(name: str) -> str:
-    """Return `name` in lower case, without punctuation and without trailing legal suffixes."""
-    text = re.sub(r"[^a-z0-9\s]", "", name.lower())
+    """Return `name` in lower case, without punctuation and without trailing legal suffixes.
+
+    A trailing SEC state marker such as `/DE/` is removed too.
+    """
+    text = re.sub(r"/[a-z]{2}/\s*$", "", name.lower())
+    text = re.sub(r"[^a-z0-9\s]", "", text)
     words = text.split()
     while len(words) > 1 and words[-1] in LEGAL_SUFFIXES:
         words.pop()
@@ -181,7 +187,7 @@ def write_sectors(con: duckdb.DuckDBPyConnection, etfs: dict[str, str]) -> None:
 
 
 def write_load(
-    con: duckdb.DuckDBPyConnection, now: datetime, total: int, dropped: dict[str, int]
+    con: duckdb.DuckDBPyConnection, loaded_at: datetime, total: int, dropped: dict[str, int]
 ) -> None:
     con.execute(
         """
@@ -192,13 +198,18 @@ def write_load(
             rows_total = excluded.rows_total,
             dropped = excluded.dropped
         """,
-        [now, total, json.dumps(dropped)],
+        [loaded_at, total, json.dumps(dropped)],
     )
 
 
 def parse_sec_rows(content: bytes, dropped: dict[str, int]) -> dict[str, tuple[str, str]]:
-    """Return ticker -> (cik, name). Count unusable rows in `dropped`."""
+    """Return ticker -> (cik, name). Count unusable rows in `dropped`.
+
+    Raise `ValueError` if the body is not a JSON object or list, or has no usable row.
+    """
     data = json.loads(content)
+    if not isinstance(data, dict | list):
+        raise ValueError("the body is not a JSON object or list")
     entries = data.values() if isinstance(data, dict) else data
     found: dict[str, tuple[str, str]] = {}
     for entry in entries:
@@ -215,6 +226,8 @@ def parse_sec_rows(content: bytes, dropped: dict[str, int]) -> dict[str, tuple[s
             dropped["duplicate_ticker"] = dropped.get("duplicate_ticker", 0) + 1
         else:
             found[ticker] = (cik, name)
+    if not found:
+        raise ValueError("the body has no usable company row")
     return found
 
 
@@ -227,16 +240,15 @@ def load_companies(
     """Load the universe file and the SEC company list into `companies`.
 
     Store `client.cfg.sectors.etf` with the rows, so reads give the same ETF for the same store.
-    Skip the load when the stored rows are younger than `max_age` and match the universe file.
+    Skip the load when the stored rows were fetched within `max_age` and match the universe file.
     The write is one transaction. A failed load leaves the stored rows as they were.
     """
-    now = client.now()
     previous = read_load(con)
     universe = read_universe()
     if (
         max_age is not None
         and previous is not None
-        and now - previous[0] < max_age
+        and client.now() - previous[0] < max_age
         and read_stored_universe(con) == universe_in_store(con, universe)
     ):
         return LoadResult(
@@ -250,10 +262,13 @@ def load_companies(
 
     dropped: dict[str, int] = {}
     cache_age = timedelta(days=1) if max_age is None else max_age
-    content = client.get(
-        SEC_TICKERS_URL, source="edgar", max_age=cache_age, validate=json.loads
-    ).content
-    sec = parse_sec_rows(content, dropped)
+    response = client.get(
+        SEC_TICKERS_URL,
+        source="edgar",
+        max_age=cache_age,
+        validate=lambda body: parse_sec_rows(body, {}),
+    )
+    sec = parse_sec_rows(response.content, dropped)
     missing = sum(1 for ticker in universe if ticker not in sec)
     if missing:
         dropped["universe_not_in_sec"] = missing
@@ -285,7 +300,7 @@ def load_companies(
             con.unregister("sec_companies")
         write_sectors(con, client.cfg.sectors.etf)
         total = count_companies(con)
-        write_load(con, now, total, dropped)
+        write_load(con, response.fetched_at, total, dropped)
     return LoadResult(
         source="companies",
         key="sec",

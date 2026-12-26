@@ -78,7 +78,10 @@ def create_app(config: Config, exporter: SpanExporter | None = None) -> FastAPI:
 
     @app.exception_handler(duckdb.IOException)
     def report_locked_store(request: Request, error: duckdb.IOException) -> JSONResponse:
-        detail = "The store is in use by another tc process. Stop that process, then try again."
+        detail = (
+            "The store is in use by another tc process. Stop that process, then try again. "
+            f"If no other process uses the store, its file is damaged. {error}"
+        )
         return JSONResponse(status_code=503, content={"detail": detail})
 
     @app.get("/health")
@@ -117,4 +120,6 @@ def create_app(config: Config, exporter: SpanExporter | None = None) -> FastAPI:
 
 
 def serve(config: Config) -> None:
+    # Parallel requests on a new store conflict when each of them creates the tables.
+    store.connect(config.store_path).close()
     uvicorn.run(create_app(config), host=config.api_host, port=config.api_port)

@@ -2,7 +2,7 @@ import datetime as dt
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, get_args
 
 import duckdb
 import pandas as pd
@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 
 from thesischeck import facts, fetch, macro, prices
 from thesischeck.companies import (
+    ITEM_ERRORS,
     Company,
     Coverage,
     LoadResult,
@@ -27,8 +28,9 @@ from thesischeck.serve import ErrorDetail, Store
 router = APIRouter()
 
 LoadSourceName = Literal["facts", "prices", "macro"]
-LOAD_ORDER: tuple[LoadSourceName, ...] = ("facts", "prices", "macro")
-SOURCE_ERRORS = (fetch.OfflineMiss, fetch.NotFound, fetch.Refused, fetch.TooLarge, fetch.BadBody)
+LOAD_ORDER: tuple[LoadSourceName, ...] = get_args(LoadSourceName)
+# An unknown ticker is an error of the request, not of the source, so it does not give a 502.
+SOURCE_ERRORS = tuple(error for error in ITEM_ERRORS if error is not UnknownTicker)
 NOT_FOUND: dict[int | str, dict[str, Any]] = {404: {"model": ErrorDetail}}
 
 

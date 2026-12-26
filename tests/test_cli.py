@@ -12,8 +12,8 @@ from fastapi.testclient import TestClient
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from typer.testing import CliRunner
 
-from thesischeck import cli, llm, serve, store
-from thesischeck.config import CONFIG_ENV, Config, load_config
+from thesischeck import cli, evals, llm, serve, store
+from thesischeck.config import CONFIG_ENV, Config, ConfigError, load_config
 
 REPO_CONFIG = Path(__file__).resolve().parent.parent / "thesischeck.toml"
 ROLES = ("parse", "extract", "research", "write", "chat", "judge", "embed")
@@ -91,14 +91,6 @@ def file_config(config_file: Path) -> Config:
     return load_config(config_file)
 
 
-@pytest.fixture
-def memory_spans(monkeypatch: pytest.MonkeyPatch) -> InMemorySpanExporter:
-    exporter = InMemorySpanExporter()
-    make = llm.make_tracer_provider
-    monkeypatch.setattr(llm, "make_tracer_provider", lambda config, _=None: make(config, exporter))
-    return exporter
-
-
 class TestGetClient:
     def test_returns_client_when_server_answers_on_configured_port(self, file_config: Config):
         server = uvicorn.Server(
@@ -156,6 +148,36 @@ class TestDemoCommand:
         assert run.kind == "demo"
 
 
+class TestReadConfig:
+    def test_prints_whole_message_when_config_is_invalid(self, runner: CliRunner, tmp_path: Path):
+        path = tmp_path / "tc.toml"
+        path.write_text('unknown_key = "x"\n', encoding="utf-8")
+
+        result = runner.invoke(cli.build_cli(), ["demo", "--config", str(path)])
+
+        assert result.exit_code == 2
+        assert "[type=extra_forbidden" in result.output
+
+
+@pytest.mark.parametrize("args", [("demo",), ("eval", "demo"), ("serve",)])
+def test_exits_1_with_one_line_when_store_is_in_use(
+    runner: CliRunner,
+    config_file: Path,
+    memory_spans,
+    locked_store,
+    monkeypatch: pytest.MonkeyPatch,
+    args: tuple[str, ...],
+):
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: None)
+
+    result = runner.invoke(cli.build_cli(), [*args, "--config", str(config_file)])
+
+    [line] = result.output.strip().splitlines()
+    assert result.exit_code == 1
+    assert line.startswith("the store is in use by another tc process")
+    assert "Could not set lock on file" in line
+
+
 class TestEvalCommand:
     def test_writes_eval_row_when_demo_eval_runs(
         self, runner: CliRunner, config_file: Path, file_config: Config, memory_spans
@@ -188,6 +210,65 @@ class TestEvalCommand:
 
         assert result.exit_code == 2
         assert "No eval named nope" in result.output
+
+    def test_exits_2_with_message_when_name_looks_like_markup(
+        self, runner: CliRunner, config_file: Path
+    ):
+        result = runner.invoke(cli.build_cli(), ["eval", "[/red]", "--config", str(config_file)])
+
+        assert result.exit_code == 2
+        assert "No eval named [/red]" in result.output
+
+    def test_loads_eval_package_once_when_eval_runs(
+        self,
+        runner: CliRunner,
+        config_file: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        memory_spans,
+    ):
+        names: list[str] = []
+        load = evals.load_eval
+        monkeypatch.setattr(evals, "load_eval", lambda name: names.append(name) or load(name))
+
+        result = runner.invoke(cli.build_cli(), ["eval", "demo", "--config", str(config_file)])
+
+        assert result.exit_code == 0, result.output
+        assert names == ["demo"]
+
+    def test_exits_1_with_one_line_when_model_has_no_price(
+        self,
+        runner: CliRunner,
+        config_file: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        memory_spans,
+    ):
+        def refuse(model: str) -> None:
+            raise ConfigError(f"no price for {model}")
+
+        monkeypatch.setattr(llm, "check_price", refuse)
+        args = ["eval", "demo", "--model", "openai/unpriced"]
+
+        result = runner.invoke(cli.build_cli(), [*args, "--config", str(config_file)])
+
+        assert result.exit_code == 1
+        assert result.output.strip() == "no price for openai/unpriced"
+
+    def test_exits_1_with_one_line_when_eval_has_no_data(
+        self,
+        runner: CliRunner,
+        config_file: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        memory_spans,
+    ):
+        def run_without_data(session, name, models):
+            raise evals.EvalError("no expected file")
+
+        monkeypatch.setattr(evals, "run_eval", run_without_data)
+
+        result = runner.invoke(cli.build_cli(), ["eval", "demo", "--config", str(config_file)])
+
+        assert result.exit_code == 1
+        assert result.output.strip() == "no expected file"
 
 
 class TestLockPrompts:

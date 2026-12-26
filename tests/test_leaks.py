@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CONTENT_PATTERNS = {
     "home path": re.compile(r"[A-Za-z]:[\\/]+Users[\\/]+\w|/home/\w+/|/Users/\w+/"),
     "api key": re.compile(
-        r"sk-ant-[\w-]{8,}|sk-[A-Za-z0-9]{20,}|tvly-[A-Za-z0-9]{10,}"
+        r"sk-ant-[\w-]{8,}|sk-[\w-]{20,}|tvly-[\w-]{10,}"
         r"|gh[pous]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}"
     ),
     "private key": re.compile(r"BEGIN [A-Z ]*PRIVATE KEY"),
@@ -31,6 +31,18 @@ def repo_files() -> list[str]:
         check=True,
     )
     return [line for line in out.stdout.splitlines() if line]
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "sk-proj-" + "Ab1_" * 6,
+        "sk-or-v1-" + "0f" * 12,
+        "tvly-dev-" + "Ab1" * 4,
+    ],
+)
+def test_matches_api_key_when_key_has_a_hyphenated_prefix(key: str):
+    assert CONTENT_PATTERNS["api key"].search(f'key = "{key}"')
 
 
 def test_holds_no_private_path_when_listing_committable_files(repo_files: list[str]):

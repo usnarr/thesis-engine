@@ -13,6 +13,8 @@ from thesischeck import facts
 TOLERANCE = dt.timedelta(days=3)
 ONE_DAY = dt.timedelta(days=1)
 QUARTER_DAYS = 91.3
+MIN_QUARTER_DAYS = 80
+MEAN_YEAR_DAYS = 365.25
 MIN_YEAR_DAYS = 350
 MAX_YEAR_DAYS = 380
 # The original 10-K comes within months of the year end. A later filing repeats the year as a
@@ -20,7 +22,6 @@ MAX_YEAR_DAYS = 380
 MAX_ORIGINAL_FILING_DAYS = 300
 ANNUAL_FORMS = ("10-K", "10-K/A")
 SUM_TOLERANCE = 0.005
-KINDS = ("flow", "stock", "per_share", "average", "cover")
 SUM_KINDS = ("flow", "per_share")
 POINT_KINDS = ("stock", "cover")
 SPLIT_KINDS = ("per_share", "average", "cover")
@@ -34,12 +35,12 @@ class Row(BaseModel):
     The period functions read only the dates, `form`, `fp`, `fy` and `filed`.
     """
 
-    tag: str = ""
-    unit: str = ""
+    tag: str
+    unit: str
     start: dt.date | None = None
     end: dt.date
-    value: float = 0.0
-    accession: str = ""
+    value: float
+    accession: str
     form: str
     fp: str | None = None
     fy: int | None = None
@@ -58,17 +59,17 @@ class Window(BaseModel):
 def find_windows(rows: Sequence[Row]) -> list[Window]:
     """Return the fiscal years of one company, oldest first, then the open year.
 
-    A year is a 10-K or 10-K/A row of 350 to 380 days with `fp = "FY"`.
+    A year is a 10-K or 10-K/A row of 350 to 380 days with `fp = "FY"`, filed after its end.
     Its fiscal year is the `fy` of the first filing that reported it.
-    If that filing is a later comparative or has no `fy`, the fiscal year follows the offset
-    between `fy` and the calendar year of the other years.
+    If that filing is a later comparative or has no `fy`, the fiscal year counts from the nearest
+    year with a usable `fy`. If no year has one, it is the calendar year of the end date.
     Return an empty list when no row makes a year.
     """
     spans: dict[tuple[dt.date, dt.date], list[Row]] = {}
     for row in rows:
         if row.start is None or row.form not in ANNUAL_FORMS or row.fp != "FY":
             continue
-        if is_year(row.start, row.end):
+        if row.filed > row.end and is_year(row.start, row.end):
             spans.setdefault((row.start, row.end), []).append(row)
     if not spans:
         return []
@@ -78,11 +79,15 @@ def find_windows(rows: Sequence[Row]) -> list[Window]:
         first = min(group, key=lambda row: row.filed)
         if first.fy is not None and (first.filed - span[1]).days <= MAX_ORIGINAL_FILING_DAYS:
             trusted[span] = first.fy
-    offsets = Counter(year - span[1].year for span, year in trusted.items())
-    offset = offsets.most_common(1)[0][0] if offsets else 0
+
+    def find_year(end: dt.date) -> int:
+        if not trusted:
+            return end.year
+        nearest = min(trusted, key=lambda span: abs(span[1] - end))
+        return trusted[nearest] + round((end - nearest[1]).days / MEAN_YEAR_DAYS)
 
     bounds: list[tuple[int, dt.date, dt.date | None]] = [
-        (trusted.get(span, span[1].year + offset), span[0], span[1])
+        (trusted[span] if span in trusted else find_year(span[1]), span[0], span[1])
         for span in sorted(spans, key=lambda span: span[1])
     ]
     last_year, _, last_end = bounds[-1]
@@ -105,8 +110,8 @@ def find_quarter_ends(rows: Sequence[Row], start: dt.date) -> dict[int, dt.date]
     for row in rows:
         if row.start is None or abs(row.start - start) > TOLERANCE:
             continue
-        index = round(count_days(row.start, row.end) / QUARTER_DAYS)
-        if 1 <= index <= 3:
+        index = count_quarters(row.start, row.end)
+        if index is not None:
             ends.setdefault(index, Counter())[row.end] += 1
     return {index: counts.most_common(1)[0][0] for index, counts in sorted(ends.items())}
 
@@ -145,30 +150,32 @@ def label_duration(start: dt.date, end: dt.date, window: Window) -> facts.Fiscal
     if is_near(start, window.start):
         if window.end is not None and is_near(end, window.end):
             return "FY"
-        index = round(count_days(start, end) / QUARTER_DAYS)
-        return YTD_PERIODS[index] if 1 <= index <= 3 else None
+        index = count_quarters(start, end)
+        return None if index is None else YTD_PERIODS[index]
     ends: dict[int, dt.date | None] = {0: window.start - ONE_DAY, **window.quarter_ends}
     ends[4] = window.end
     for index in (2, 3, 4):
         before, after = ends.get(index - 1), ends.get(index)
-        if before is not None and after is not None and start == before + ONE_DAY and end == after:
+        if before is None or after is None:
+            continue
+        if is_near(start, before + ONE_DAY) and is_near(end, after):
             return QUARTERS[index]
     return None
 
 
-def derive_quarters(values: list[facts.Value], kind: str) -> list[facts.Value]:
+def derive_quarters(values: list[facts.Value], kind: facts.Kind) -> list[facts.Value]:
     """Return quarterly values from the reported period values, oldest first.
 
     A `flow` metric differences the year-to-date values.
+    A derived quarter gets `mixed_vintages` when a value it subtracts was filed after the total.
     If four quarters miss the fiscal-year value by more than 0.5%, each gets `quarters_do_not_sum`.
     A `per_share` metric derives like a `flow` metric and marks each derived quarter.
     A `stock` or `cover` metric keeps the point values. Its Q4 falls back to the fiscal-year value.
     An `average` metric without a reported Q4 fills the Q4 slot with the fiscal-year value and
     marks it `q4_is_fy_average`.
     A quarter that cannot be derived is left out. Two values for one fiscal period keep the
-    one with the newest `known_at`. Raise `ValueError` on an unknown kind.
+    one with the newest `known_at`.
     """
-    check_kind(kind)
     years: dict[int, dict[facts.FiscalPeriod, facts.Value]] = {}
     for value in values:
         if value.fiscal_year is None or value.fiscal_period is None:
@@ -222,16 +229,17 @@ def get_average_quarters(
 
 
 def get_sum_quarters(
-    year: int, periods: dict[facts.FiscalPeriod, facts.Value], kind: str
+    year: int, periods: dict[facts.FiscalPeriod, facts.Value], kind: facts.Kind
 ) -> list[facts.Value]:
+    held = {period: value for period, value in periods.items() if value.value is not None}
     quarters: dict[int, facts.Value] = {}
     for index, quarter in QUARTERS.items():
-        reported = periods.get(quarter)
-        total = periods.get(YTD_PERIODS[index])
+        reported = held.get(quarter)
+        total = held.get(YTD_PERIODS[index])
         if reported is not None:
             quarters[index] = label_quarter(reported, year, quarter, "Q")
         elif index > 1 and total is not None:
-            before = periods.get(YTD_PERIODS[index - 1])
+            before = held.get(YTD_PERIODS[index - 1])
             parts = [before] if before is not None else [quarters.get(i) for i in range(1, index)]
             if all(part is not None for part in parts):
                 formula = "q4_derive" if index == 4 else "ytd_diff"
@@ -242,7 +250,7 @@ def get_sum_quarters(
                     derived.warnings = merge([derived.warnings, ["derived_eps_approx"]])
                 quarters[index] = derived
 
-    fiscal = periods.get("FY")
+    fiscal = held.get("FY")
     numbers = [q.value for q in quarters.values() if q.value is not None]
     if (
         fiscal is not None
@@ -268,6 +276,9 @@ def subtract(
     result = None
     if total.value is not None and len(numbers) == len(parts):
         result = total.value - sum(numbers)
+    warnings = merge([value.warnings for value in inputs])
+    if any(get_known_at(part) > get_known_at(total) for part in parts):
+        warnings = merge([warnings, ["mixed_vintages"]])
     return facts.Value(
         ticker=total.ticker,
         metric=total.metric,
@@ -282,11 +293,11 @@ def subtract(
         known_at=max(known) if known else None,
         formula_id=formula,
         ids=merge([value.ids for value in inputs]),
-        warnings=merge([value.warnings for value in inputs]),
+        warnings=warnings,
     )
 
 
-def sum_ttm(quarters: list[facts.Value], kind: str) -> facts.Value:
+def sum_ttm(quarters: list[facts.Value], kind: facts.Kind) -> facts.Value:
     """Return the trailing twelve months that end at the last quarter of `quarters`.
 
     `quarters` is oldest first and each quarter carries its fiscal year and quarter.
@@ -295,10 +306,8 @@ def sum_ttm(quarters: list[facts.Value], kind: str) -> facts.Value:
     Then `value` and `known_at` are None, `ids` is empty and a `missing_quarter:<label>` warning
     names the quarter.
     Other kinds return the last quarter as a `point` value with `formula_id` `latest`.
-    Raise `ValueError` on an unknown kind, if `quarters` is empty, or if the last value has
-    no fiscal quarter.
+    Raise `ValueError` if `quarters` is empty, or if the last value has no fiscal quarter.
     """
-    check_kind(kind)
     if not quarters:
         raise ValueError("no quarter to sum: pass at least one quarter")
     last = quarters[-1]
@@ -374,14 +383,13 @@ def find_gaps(window: list[facts.Value]) -> list[str]:
 
 
 def check_splits(
-    value: facts.Value, known: Sequence[dt.date], splits: Sequence[dt.date], kind: str
+    value: facts.Value, known: Sequence[dt.date], splits: Sequence[dt.date], kind: facts.Kind
 ) -> facts.Value:
     """Return `value` with `split_in_window` when a split date lies within the `known` dates.
 
     `known` holds the `known_at` dates of the inputs. Only `per_share`, `average` and `cover`
     values are checked. The number is never rescaled.
     """
-    check_kind(kind)
     if kind not in SPLIT_KINDS or not known:
         return value
     oldest, newest = min(known), max(known)
@@ -427,14 +435,16 @@ def count_days(start: dt.date, end: dt.date) -> int:
     return (end - start).days + 1
 
 
+def count_quarters(start: dt.date, end: dt.date) -> int | None:
+    """Return how many quarters, 1 to 3, a year-to-date span covers, or None when it fits none."""
+    days = count_days(start, end)
+    index = round(days / QUARTER_DAYS)
+    return index if 1 <= index <= 3 and days >= MIN_QUARTER_DAYS * index else None
+
+
 def is_year(start: dt.date, end: dt.date) -> bool:
     return MIN_YEAR_DAYS <= count_days(start, end) <= MAX_YEAR_DAYS
 
 
 def is_near(day: dt.date, target: dt.date) -> bool:
     return abs(day - target) <= TOLERANCE
-
-
-def check_kind(kind: str) -> None:
-    if kind not in KINDS:
-        raise ValueError(f"unknown metric kind {kind!r}: use one of {', '.join(KINDS)}")

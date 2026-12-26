@@ -1,11 +1,14 @@
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import duckdb
 import pytest
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import Tracer, format_span_id, format_trace_id
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from thesischeck import llm, store
 from thesischeck.config import Config, ConfigError, Limits, Models
@@ -49,6 +52,64 @@ def calls(session: llm.Session, con: duckdb.DuckDBPyConnection):
         return store.list_llm_calls(con, session.run_id or "")
 
     return read
+
+
+class PriceMissing(Exception):
+    pass
+
+
+class FakeLitellm:
+    """Stand-in for the `litellm` module. It has a price for the models in `prices` only."""
+
+    ModelNotMappedError = PriceMissing
+
+    def __init__(self, prices: dict[str, float]) -> None:
+        self.prices = prices
+        self.requests: list[dict[str, Any]] = []
+
+    def supports_function_calling(self, model: str) -> bool:
+        return True
+
+    def get_model_info(self, model: str) -> dict[str, float]:
+        if model not in self.prices:
+            raise PriceMissing(model)
+        return {"input_cost_per_token": self.prices[model]}
+
+    def completion_cost(self, completion_response: SimpleNamespace) -> float:
+        return self.get_model_info(completion_response.model)["input_cost_per_token"]
+
+    def completion(self, **request: Any) -> SimpleNamespace:
+        self.requests.append(request)
+        message = SimpleNamespace(content='{"claims": ["a"]}', tool_calls=None)
+        return SimpleNamespace(
+            model=request["model"],
+            choices=[SimpleNamespace(message=message)],
+            usage=SimpleNamespace(prompt_tokens=3, completion_tokens=2),
+            _hidden_params={},
+        )
+
+    def embedding(self, **request: Any) -> SimpleNamespace:
+        self.requests.append(request)
+        return SimpleNamespace(
+            model=request["model"],
+            data=[{"embedding": [float(len(text))]} for text in request["input"]],
+            usage=SimpleNamespace(prompt_tokens=3),
+            _hidden_params={},
+        )
+
+
+@pytest.fixture
+def litellm(monkeypatch: pytest.MonkeyPatch) -> FakeLitellm:
+    fake = FakeLitellm(prices={"openai/priced": 0.25})
+    monkeypatch.setattr(llm, "import_litellm", lambda: fake)
+    return fake
+
+
+def use_model(session: llm.Session, role: str, model: str) -> llm.Session:
+    models = session.config.models.model_copy(update={role: model})
+    return session.model_copy(
+        update={"config": session.config.model_copy(update={"models": models})}
+    )
 
 
 class TestLoadPrompt:
@@ -243,6 +304,20 @@ class TestOpenRun:
         assert run.status == "done"
         assert run.finished_at is not None
 
+    def test_marks_run_failed_with_error_name_when_body_is_interrupted(
+        self, config, con, tracer: Tracer
+    ):
+        with (
+            pytest.raises(KeyboardInterrupt),
+            llm.open_run(config, con, tracer, kind="test") as session,
+        ):
+            raise KeyboardInterrupt
+
+        run = store.get_run(con, session.run_id or "")
+        assert run is not None
+        assert run.status == "failed"
+        assert run.error == "KeyboardInterrupt"
+
     def test_marks_run_failed_with_error_when_body_raises(self, config, con, tracer: Tracer):
         with (
             pytest.raises(RuntimeError),
@@ -266,6 +341,71 @@ class TestEmbed:
         assert len(first) == 2
         assert [call.cache_hit for call in calls()] == [False, True]
 
+    def test_sends_only_new_texts_when_some_texts_are_cached(self, session, calls, litellm):
+        remote = use_model(session, "embed", "openai/priced")
+        llm.embed(remote, ["a", "ccc"])
+
+        vectors = llm.embed(remote, ["ccc", "bb", "a", "bb"])
+
+        assert vectors == [[3.0], [2.0], [1.0], [2.0]]
+        assert [request["input"] for request in litellm.requests] == [["a", "ccc"], ["bb"]]
+        assert [call.cache_hit for call in calls()] == [False, False]
+
+    def test_records_cache_hit_when_every_text_was_cached_by_other_calls(self, session, calls):
+        llm.embed(session, ["a"])
+        llm.embed(session, ["b"])
+
+        llm.embed(session, ["b", "a"])
+
+        assert [call.cache_hit for call in calls()] == [False, False, True]
+
+    def test_records_price_when_provider_sends_no_cost(self, session, calls, litellm):
+        llm.embed(use_model(session, "embed", "openai/priced"), ["a"])
+
+        assert [call.cost_usd for call in calls()] == [0.25]
+
+    def test_raises_before_the_call_when_remote_model_has_no_price(self, session, litellm):
+        with pytest.raises(ConfigError, match="no price"):
+            llm.embed(use_model(session, "embed", "openai/unpriced"), ["a"])
+
+        assert litellm.requests == []
+
+    def test_records_zero_cost_when_model_is_local(self, session, calls, litellm):
+        llm.embed(use_model(session, "embed", "lm_studio/any"), ["a"])
+
+        assert [call.cost_usd for call in calls()] == [0.0]
+
+    def test_passes_configured_timeout_when_model_is_called(self, session, litellm):
+        llm.embed(use_model(session, "embed", "openai/priced"), ["a"])
+
+        assert litellm.requests[0]["timeout"] == Limits().timeout_s
+
+
+class TestCompleteLitellm:
+    def test_returns_reply_with_zero_cost_when_model_is_local(
+        self, session, prompt, calls, litellm
+    ):
+        result = llm.ask(use_model(session, "parse", "lm_studio/any"), "parse", prompt, Claims)
+
+        assert result == Claims(claims=["a"])
+        assert [call.cost_usd for call in calls()] == [0.0]
+
+    def test_records_price_when_provider_sends_no_cost(self, session, prompt, calls, litellm):
+        llm.ask(use_model(session, "parse", "openai/priced"), "parse", prompt, Claims)
+
+        assert [call.cost_usd for call in calls()] == [0.25]
+
+    def test_raises_before_the_call_when_remote_model_has_no_price(self, session, prompt, litellm):
+        with pytest.raises(ConfigError, match="no price"):
+            llm.ask(use_model(session, "parse", "openai/unpriced"), "parse", prompt, Claims)
+
+        assert litellm.requests == []
+
+    def test_passes_configured_timeout_when_model_is_called(self, session, prompt, litellm):
+        llm.ask(use_model(session, "parse", "openai/priced"), "parse", prompt, Claims)
+
+        assert litellm.requests[0]["timeout"] == Limits().timeout_s
+
 
 class TestCheckModels:
     def test_accepts_fake_models_when_all_support_tools(self, config: Config):
@@ -285,6 +425,21 @@ class TestCheckModels:
         models = config.models.model_copy(update={"judge": llm.FAKE_NO_TOOLS})
 
         llm.check_models(config.model_copy(update={"models": models}))
+
+    @pytest.mark.parametrize("role", ["parse", "embed"])
+    def test_rejects_remote_model_when_litellm_has_no_price(
+        self, session: llm.Session, litellm, role: str
+    ):
+        config = use_model(session, role, "openai/unpriced").config
+
+        with pytest.raises(ConfigError, match="openai/unpriced"):
+            llm.check_models(config)
+
+    @pytest.mark.parametrize("model", ["lm_studio/any", "openai/priced"])
+    def test_accepts_model_when_it_is_local_or_has_a_price(
+        self, session: llm.Session, litellm, model: str
+    ):
+        llm.check_models(use_model(session, "parse", model).config)
 
 
 def metadata_of(exporter: InMemorySpanExporter, name: str) -> dict:
@@ -343,6 +498,9 @@ class TestIsLocal:
             ("ollama_chat/llama3.1:8b", True),
             ("fake/cloud-parse", False),
             ("anthropic/claude-sonnet-4-5", False),
+            ("lm_studio/any", True),
+            ("ollama/gpt-oss:120b-cloud", False),
+            ("ollama_chat/glm-4.6:cloud", False),
         ],
     )
     def test_reports_whether_model_runs_here_when_role_is_given(
@@ -351,6 +509,95 @@ class TestIsLocal:
         models = config.models.model_copy(update={"parse": model})
 
         assert llm.is_local(config.model_copy(update={"models": models}), "parse") is local
+
+
+def read_spans(exporter: InMemorySpanExporter) -> str:
+    return "".join(span.to_json() for span in exporter.get_finished_spans())
+
+
+class TestPrivateText:
+    SECRET = "Zebra-7731"
+
+    def test_keeps_reply_out_of_spans_and_run_when_private_ask_fails(
+        self, config, con, tracer: Tracer, exporter: InMemorySpanExporter, prompt
+    ):
+        reply = llm.Reply(content=json.dumps({"claims": self.SECRET}))
+        script = llm.FakeScript(replies=[reply, reply])
+
+        with (
+            pytest.raises(llm.SchemaError, match="claims"),
+            llm.open_run(config, con, tracer, kind="test") as session,
+        ):
+            scripted = session.model_copy(update={"script": script})
+            llm.ask(scripted, "parse", prompt, Claims, private=True)
+
+        run = store.get_run(con, session.run_id or "")
+        assert run is not None
+        assert run.error is not None
+        assert self.SECRET not in run.error
+        assert "SchemaError" in read_spans(exporter)
+        assert self.SECRET not in read_spans(exporter)
+
+    def test_keeps_arguments_out_of_spans_when_tool_arguments_are_invalid(
+        self, session, exporter: InMemorySpanExporter, prompt, tool
+    ):
+        call = llm.ToolCall(id="c1", name="get_facts", arguments=json.dumps({"x": self.SECRET}))
+        script = llm.FakeScript(
+            replies=[
+                llm.Reply(content="", tool_calls=[call]),
+                llm.Reply(content='{"status": "a", "source": "b"}'),
+            ]
+        )
+
+        llm.run(session.model_copy(update={"script": script}), "research", prompt, [tool], Finding)
+
+        answer = script.calls[1].messages[-1]["content"]
+        assert answer.startswith("Invalid arguments for get_facts")
+        assert "ticker" in answer
+        assert self.SECRET not in read_spans(exporter)
+
+
+class TestCallTool:
+    def test_propagates_validation_error_when_tool_itself_raises_it(self, session, prompt):
+        def read_row(args: TickerArgs) -> str:
+            return Finding.model_validate({}).status
+
+        broken = llm.Tool(name="read_row", description="Row.", args=TickerArgs, call=read_row)
+
+        with pytest.raises(ValidationError, match="Finding"):
+            llm.run(session, "research", prompt, [broken], Finding)
+
+
+class TestCache:
+    def test_reads_whole_entry_when_threads_write_the_same_key(self, tmp_path: Path):
+        payload = {"content": "x" * 200_000}
+
+        def write_then_read(_: int) -> dict[str, Any] | None:
+            llm.write_cache(tmp_path, "ab12", payload)
+            return llm.read_cache(tmp_path, "ab12")
+
+        with ThreadPoolExecutor(16) as pool:
+            entries = list(pool.map(write_then_read, range(200)))
+
+        assert all(entry == payload for entry in entries)
+        assert [path.name for path in tmp_path.rglob("*") if path.is_file()] == ["ab12.json"]
+
+
+class TestMakeTracerProvider:
+    def test_limits_export_time_when_no_exporter_is_given(
+        self, config: Config, monkeypatch: pytest.MonkeyPatch
+    ):
+        timeouts: list[float | None] = []
+
+        def make_exporter(endpoint: str, timeout: float | None = None) -> InMemorySpanExporter:
+            timeouts.append(timeout)
+            return InMemorySpanExporter()
+
+        monkeypatch.setattr(llm, "OTLPSpanExporter", make_exporter)
+
+        llm.make_tracer_provider(config).shutdown()
+
+        assert timeouts == [llm.OTLP_TIMEOUT_S]
 
 
 class TestPrivacy:

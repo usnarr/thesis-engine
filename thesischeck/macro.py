@@ -74,9 +74,17 @@ def count_rows(con: duckdb.DuckDBPyConnection, name: str) -> int:
 
 
 def is_fresh(
-    con: duckdb.DuckDBPyConnection, client: Client, name: str, max_age: dt.timedelta | None
+    con: duckdb.DuckDBPyConnection,
+    client: Client,
+    name: str,
+    series_id: str,
+    max_age: dt.timedelta | None,
 ) -> bool:
+    """Return True if the last load is younger than `max_age` and stored only `series_id` rows."""
     if max_age is None:
+        return False
+    stored = con.execute("SELECT DISTINCT series_id FROM macro WHERE name = ?", [name]).fetchall()
+    if stored != [(series_id,)]:
         return False
     row = con.execute(
         "SELECT loaded_at FROM loads WHERE source = 'macro' AND \"key\" = ?", [name]
@@ -95,7 +103,8 @@ def load(
 ) -> list[LoadResult]:
     """Fetch the named series, or every configured series if `names` is None, and store them.
 
-    Return one `LoadResult` per series. A series loaded within `max_age` is skipped.
+    Return one `LoadResult` per series. A series fetched within `max_age` is skipped, unless
+    config maps the name to another series id. Then the load replaces the stored rows.
     A series that fails with a `companies.ITEM_ERRORS` error gets the warning `error:<reason>`
     and adds no rows. The load goes on with the next series.
     Raise `ConfigError` for a name that config does not map, or if the API key variable is unset.
@@ -109,13 +118,13 @@ def load(
     cache_age = dt.timedelta(days=1) if max_age is None else max_age
     results = []
     for name in names:
-        if is_fresh(con, client, name, max_age):
+        series = fred.series[name]
+        if is_fresh(con, client, name, series.id, max_age):
             results.append(read_load_result(con, name))
             continue
         api_key = os.environ.get(fred.api_key_env)
         if not api_key:
             raise ConfigError(f"The environment variable {fred.api_key_env} is not set.")
-        series = fred.series[name]
         try:
             response = client.get(
                 FRED_URL,
@@ -129,19 +138,28 @@ def load(
             results.append(read_load_result(con, name, skipped=False, warning=name_error(error)))
             continue
         rows, missing = parse_observations(response.content, series.scale, lag)
-        before = count_rows(con, name)
         dropped = {"missing": missing} if missing else {}
+        # Within one INSERT, DuckDB keeps the first row of a repeated key, not the last.
+        frame = pd.DataFrame(rows, columns=["date", "value", "known_at"]).drop_duplicates(
+            "date", keep="last"
+        )
         with store.transaction(con):
-            if rows:
-                con.executemany(
+            con.execute("DELETE FROM macro WHERE name = ? AND series_id <> ?", [name, series.id])
+            con.register("new_points", frame)
+            try:
+                before = count_rows(con, name)
+                con.execute(
                     'INSERT OR REPLACE INTO macro (name, series_id, "date", "value", known_at) '
-                    "VALUES (?, ?, ?, ?, ?)",
-                    [(name, series.id, day, value, known_at) for day, value, known_at in rows],
+                    'SELECT ?, ?, CAST("date" AS DATE), CAST("value" AS DOUBLE), '
+                    "CAST(known_at AS DATE) FROM new_points",
+                    [name, series.id],
                 )
+            finally:
+                con.unregister("new_points")
             con.execute(
                 'INSERT OR REPLACE INTO loads (source, "key", loaded_at, rows_total, dropped) '
                 "VALUES ('macro', ?, ?, ?, ?)",
-                [name, client.now(), count_rows(con, name), json.dumps(dropped)],
+                [name, response.fetched_at, count_rows(con, name), json.dumps(dropped)],
             )
         total = count_rows(con, name)
         results.append(

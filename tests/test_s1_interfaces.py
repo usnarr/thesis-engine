@@ -322,7 +322,7 @@ class TestCli:
         assert load("cli_facts").app.info.name is None
         assert load("cli_facts") in cli.list_app_modules()
 
-    def test_eval_fundamentals_reaches_generic_command(self, tmp_path: Path):
+    def test_eval_fundamentals_reaches_generic_command(self, tmp_path: Path, memory_spans):
         path = tmp_path / "tc.toml"
         path.write_text(
             'store_path = "s.duckdb"\ncache_path = "c"\n[models]\n'
@@ -335,7 +335,11 @@ class TestCli:
             cli.build_cli(), ["eval", "fundamentals", "--config", str(path)]
         )
 
+        recorded = any((ROOT / "tests" / "golden" / "expected").glob("*.toml"))
+        line = "fundamentals  none  prompt none" if recorded else "no expected file in"
         assert "No such command" not in result.output
+        assert result.exit_code == (0 if recorded else 1), result.output
+        assert line in result.output
 
     def test_openapi_keeps_s0_paths(self):
         from fastapi.testclient import TestClient

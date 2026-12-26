@@ -142,6 +142,7 @@ def _fetch(client: Client, ticker: str, start: dt.date) -> pd.DataFrame:
 
     yfinance hides the HTTP status and the response size. So the log row has status 200
     when the frame has rows, else 0, and its size is always 0.
+    The cookie, crumb, time zone and symbol check requests of a download get no `outbound` row.
     """
     if client.cfg.fetch.offline:
         raise OfflineMiss(f"https://{SOURCE_HOST}/v8/finance/chart/{ticker}")
@@ -171,14 +172,33 @@ def _download(symbol: str, start: dt.date) -> pd.DataFrame:
 
     The frame has one row per trading day, indexed by date. It holds the keys of
     `SOURCE_COLUMNS` and `Stock Splits` (0 on a day without a split). Its prices and volume
-    are adjusted for every split up to today.
+    are adjusted for every split up to today. It is empty when Yahoo has no data for `symbol`.
+    Any other failure raises the error of yfinance.
     """
     # yfinance is slow to import, and only a download needs it.
     import yfinance
+    from yfinance.exceptions import YFPricesMissingError, YFTzMissingError
 
-    return yfinance.Ticker(symbol).history(
-        start=start.isoformat(), interval="1d", auto_adjust=False, actions=True
-    )
+    source = yfinance.Ticker(symbol)
+    try:
+        # `raise_errors` is deprecated, but its replacement is a global setting of yfinance.
+        return source.history(
+            start=start.isoformat(),
+            interval="1d",
+            auto_adjust=False,
+            actions=True,
+            raise_errors=True,
+        )
+    except YFPricesMissingError:
+        return pd.DataFrame()
+    except YFTzMissingError:
+        # yfinance gives this error for an unknown symbol and for a failed time zone request.
+        # A request by period needs no time zone, so its error tells the two apart.
+        try:
+            source.history(period="1d", raise_errors=True)
+        except YFPricesMissingError:
+            return pd.DataFrame()
+        raise
 
 
 def _read_splits(ticker: str, frame: pd.DataFrame) -> list[Split]:
@@ -240,14 +260,15 @@ def _write(
                 con.execute("DELETE FROM prices WHERE ticker = ?", [ticker])
                 con.execute("DELETE FROM splits WHERE ticker = ?", [ticker])
             con.execute(
-                'INSERT OR REPLACE INTO prices SELECT ticker, CAST("date" AS DATE), '
-                "open, high, low, close, adj_close, volume FROM new_bars"
+                'INSERT OR REPLACE INTO prices (ticker, "date", open, high, low, close, adj_close, '
+                'volume) SELECT ticker, CAST("date" AS DATE), open, high, low, close, '
+                "adj_close, volume FROM new_bars"
             )
         finally:
             con.unregister("new_bars")
         if splits:
             con.executemany(
-                "INSERT OR REPLACE INTO splits VALUES (?, ?, ?)",
+                'INSERT OR REPLACE INTO splits (ticker, "date", ratio) VALUES (?, ?, ?)',
                 [[split.ticker, split.date, split.ratio] for split in splits],
             )
         _write_load(con, client, ticker, _count_bars(con, ticker)[0], dropped)
@@ -280,7 +301,8 @@ def _write_load(
     dropped: dict[str, int],
 ) -> None:
     con.execute(
-        "INSERT OR REPLACE INTO loads VALUES ('prices', ?, ?, ?, ?)",
+        'INSERT OR REPLACE INTO loads (source, "key", loaded_at, rows_total, dropped) '
+        "VALUES ('prices', ?, ?, ?, ?)",
         [ticker, client.now(), rows_total, json.dumps(dropped)],
     )
 

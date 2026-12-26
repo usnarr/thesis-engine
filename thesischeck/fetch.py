@@ -9,6 +9,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -67,9 +68,10 @@ class Refused(RuntimeError):
 class TooLarge(RuntimeError):
     """The response body exceeds the size limit."""
 
-    def __init__(self, url: str, limit: int | None = None) -> None:
-        size = "the size limit" if limit is None else f"{limit} bytes"
-        super().__init__(f"response larger than {size}: {url}. Raise max_bytes to accept it.")
+    def __init__(self, url: str, limit: int) -> None:
+        super().__init__(
+            f"response larger than {limit} bytes: {url}. Raise max_bytes to accept it."
+        )
         self.url = url
         self.limit = limit
 
@@ -85,11 +87,14 @@ class BadBody(RuntimeError):
 
 
 class Response(BaseModel):
+    """A 2xx answer. `fetched_at` is the UTC time of the network fetch, without a zone."""
+
     status: int
     content: bytes
     url: str
     headers: dict[str, str]
     cache_hit: bool
+    fetched_at: datetime
 
 
 class Hop(NamedTuple):
@@ -124,6 +129,8 @@ def is_public(address: str) -> bool:
     except ValueError:
         return False
     if isinstance(ip, ipaddress.IPv6Address):
+        if ip.is_site_local:
+            return False
         embedded = ip.ipv4_mapped or ip.sixtofour
         if embedded is not None and not is_public(str(embedded)):
             return False
@@ -171,11 +178,26 @@ def is_retryable(status: int) -> bool:
     return status == 429 or status >= 500
 
 
+def parse_url(url: str) -> httpx.URL:
+    """Return `url` parsed. Raise `Refused` if it is not a valid URL."""
+    try:
+        return httpx.URL(url)
+    except httpx.InvalidURL:
+        # `redact` needs a parsed URL, so cut the query and the user info from the text.
+        shown = url.partition("?")[0].rpartition("@")[2]
+        raise Refused(shown, "the URL is not valid") from None
+
+
 def check_scheme(url: httpx.URL, shown: str) -> None:
     if url.scheme not in SCHEMES:
         raise Refused(shown, f"scheme {url.scheme!r} is not allowed. Use http or https.")
     if not url.host:
         raise Refused(shown, "the URL has no host")
+    try:
+        # The socket module encodes the host in this way, and httpx does not map its error.
+        url.raw_host.decode("ascii").encode("idna")
+    except UnicodeError:
+        raise Refused(shown, "a label of the host name is empty or too long") from None
 
 
 def read_body(response: httpx.Response, shown: str, max_bytes: int | None) -> bytes:
@@ -219,7 +241,15 @@ class Client(httpx.Client):
         resolve: Callable[[str], Sequence[str]] = resolve_host,
         now: Callable[[], datetime] = utc_now,
     ) -> None:
-        super().__init__(transport=transport, timeout=cfg.fetch.timeout_s, follow_redirects=False)
+        # The jar stores nothing. The guard sends requests to an IP address, so hosts on one
+        # address would share cookies, and the cache key does not hold a cookie.
+        cookies = CookieJar(DefaultCookiePolicy(allowed_domains=()))
+        super().__init__(
+            transport=transport,
+            timeout=cfg.fetch.timeout_s,
+            follow_redirects=False,
+            cookies=cookies,
+        )
         self.cfg = cfg
         self._con = con
         self._clock = clock
@@ -248,27 +278,29 @@ class Client(httpx.Client):
 
         `max_age=None` means a cache entry never expires. A name in `secret_params` or
         `secret_headers` is sent, but it is in no cache key, no log row and no `Response.url`.
+        The cache key holds every other header.
         A cross-origin redirect drops the secret headers, `Authorization` and `Cookie`.
         `validate` gets a fetched 2xx body and raises `ValueError` if the caller cannot use it.
 
         Raises:
         - `NotFound` on 404.
-        - `Refused` on another error status after the retries, on a network error after
-          the retries, or on a guard failure.
+        - `Refused` on another error status after the retries, on a network or decoding error
+          after the retries, on an invalid URL, or on a guard failure.
         - `TooLarge` when the body, fetched or cached, is above `max_bytes`.
         - `BadBody` when `validate` raises. The body is not cached.
         - `OfflineMiss` on a cache miss in offline mode.
         - `ConfigError` on a cache miss for `source="edgar"` without `edgar.user_agent`.
         """
-        target = httpx.URL(url).copy_merge_params(dict(params or {}))
+        target = parse_url(url).copy_merge_params(dict(params or {}))
         secret = {name.lower() for name in secret_headers}
+        shown_headers = {k: v for k, v in (headers or {}).items() if k.lower() not in secret}
         return self._call(
             "GET",
             target,
             source=source,
             headers=dict(headers or {}),
             content=None,
-            key=make_key("GET", redact(target, secret_params)),
+            key=make_key("GET", redact(target, secret_params), headers=shown_headers),
             secret_params=secret_params,
             secret_headers=secret,
             max_age=max_age,
@@ -295,7 +327,7 @@ class Client(httpx.Client):
         content = encode_json(json)
         secret = {name.lower() for name in secret_headers}
         shown_headers = {k: v for k, v in (headers or {}).items() if k.lower() not in secret}
-        target = httpx.URL(url)
+        target = parse_url(url)
         return self._call(
             "POST",
             target,
@@ -326,7 +358,8 @@ class Client(httpx.Client):
         if self._con is None:
             return
         self._con.execute(
-            "INSERT INTO outbound VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO outbound (called_at, source, host, path, status, size, cache_hit) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
             [self.now(), source, host, path, status, size, cache_hit],
         )
 
@@ -409,6 +442,7 @@ class Client(httpx.Client):
             url=str(redact(final, secret_params)),
             headers=dict(hop.headers),
             cache_hit=False,
+            fetched_at=self.now(),
         )
         self._write_cache(key, response, public_only)
         return response
@@ -500,7 +534,7 @@ class Client(httpx.Client):
                         return Hop(status, response.headers, body)
                     finally:
                         response.close()
-                except httpx.TransportError as error:
+                except httpx.RequestError as error:
                     status, failure = 0, type(error).__name__
                 if attempt < retries:
                     self._sleep(get_delay(attempt, None, self._now()))
@@ -549,13 +583,14 @@ class Client(httpx.Client):
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
             content = body_path.read_bytes()
-            fetched_at = datetime.fromisoformat(meta["fetched_at"])
+            fetched_at = datetime.fromisoformat(meta["fetched_at"]).astimezone(UTC)
             response = Response(
                 status=meta["status"],
                 content=content,
                 url=meta["url"],
                 headers=meta["headers"],
                 cache_hit=True,
+                fetched_at=fetched_at.replace(tzinfo=None),
             )
         except (OSError, ValueError, KeyError, TypeError):
             return None
@@ -575,7 +610,7 @@ class Client(httpx.Client):
             "status": response.status,
             "url": response.url,
             "headers": response.headers,
-            "fetched_at": self._now().isoformat(),
+            "fetched_at": response.fetched_at.replace(tzinfo=UTC).isoformat(),
             "public_only": public_only,
         }
         write_atomic(body_path, response.content)

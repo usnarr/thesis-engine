@@ -64,6 +64,13 @@ class TestLoadConfig:
         with pytest.raises(ConfigError, match="not found"):
             load_config(tmp_path / "missing.toml")
 
+    def test_fails_when_file_is_not_toml(self, tmp_path: Path):
+        path = tmp_path / "tc.toml"
+        path.write_text("store_path = \n", encoding="utf-8")
+
+        with pytest.raises(ConfigError, match="Invalid config"):
+            load_config(path)
+
     def test_fails_when_key_is_unknown(self, config_file: Path):
         config_file.write_text(
             config_file.read_text(encoding="utf-8") + '\nunknown_key = "x"\n', encoding="utf-8"
@@ -130,6 +137,11 @@ class TestNormaliseModel:
             ("claude-sonnet-4-5-20250929", "claude-sonnet-4-5"),
             ("vertex_ai/claude-sonnet-4-5@20250929", "claude-sonnet-4-5"),
             ("ollama/llama3.1:8b", "llama3.1:8b"),
+            ("bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0", "claude-sonnet-4-5"),
+            ("openai/gpt-4o-2024-08-06", "gpt-4o"),
+            ("claude-sonnet-4-5-latest", "claude-sonnet-4-5"),
+            ("deepseek/deepseek-v3", "deepseek-v3"),
+            ("gemini/gemini-2.5-pro", "gemini-2.5-pro"),
         ],
     )
     def test_returns_bare_model_name_when_string_has_route_or_date(self, model: str, expected: str):

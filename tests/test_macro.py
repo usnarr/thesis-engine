@@ -1,5 +1,6 @@
 import datetime as dt
 import json
+import time
 
 import duckdb
 import httpx
@@ -212,6 +213,84 @@ def test_load_fetches_again_when_stored_load_is_older_than_max_age(
     assert second.skipped is False
     assert second.rows_added == 1
     assert len(web.requests) == 2
+
+
+def test_load_fetches_again_when_cached_response_is_older_than_max_age(
+    con: duckdb.DuckDBPyConnection, fake: Client, web: Web
+):
+    run_load(con, fake, ["us10y"])
+    web.pass_days(0.5)
+    run_load(con, fake, ["us10y"])
+    assert len(web.requests) == 1
+    web.pass_days(0.75)
+
+    [third] = run_load(con, fake, ["us10y"], max_age=dt.timedelta(days=1))
+
+    assert third.skipped is False
+    assert len(web.requests) == 2
+
+
+def map_ten_year(web: Web, cfg: Config, con: duckdb.DuckDBPyConnection, series_id: str) -> Client:
+    fred = cfg.fred.model_copy(update={"series": {"us10y": FredSeries(id=series_id, scale=1)}})
+    return web.connect(cfg.model_copy(update={"fred": fred}), con)
+
+
+def test_load_replaces_rows_when_series_id_changes_within_max_age(
+    con: duckdb.DuckDBPyConnection, fake: Client, web: Web
+):
+    web.pages[macro.FRED_URL] = add_observation
+    run_load(con, fake, ["us10y"])
+    web.pages[macro.FRED_URL] = read_fred_series
+    changed = map_ten_year(web, fake.cfg, con, "VIXCLS")
+
+    [result] = run_load(con, changed, ["us10y"], max_age=dt.timedelta(days=1))
+
+    assert result.skipped is False
+    assert result.rows_added == result.rows_total
+    assert con.execute("SELECT DISTINCT series_id FROM macro").fetchall() == [("VIXCLS",)]
+
+
+def test_load_fetches_again_when_series_id_changes_after_an_empty_load(
+    con: duckdb.DuckDBPyConnection, fake: Client, web: Web
+):
+    web.pages[macro.FRED_URL] = b'{"observations": []}'
+    run_load(con, fake, ["us10y"])
+    web.pages[macro.FRED_URL] = read_fred_series
+    changed = map_ten_year(web, fake.cfg, con, "VIXCLS")
+
+    [result] = run_load(con, changed, ["us10y"], max_age=dt.timedelta(days=1))
+
+    assert result.skipped is False
+    assert result.rows_added > 0
+
+
+def make_observations(days: list[dt.date]) -> bytes:
+    items = [{"date": day.isoformat(), "value": str(i)} for i, day in enumerate(days)]
+    return json.dumps({"observations": items}).encode()
+
+
+def test_load_takes_under_three_seconds_when_series_has_4000_points(
+    con: duckdb.DuckDBPyConnection, fake: Client, web: Web
+):
+    days = [dt.date(2010, 1, 1) + dt.timedelta(days=i) for i in range(4000)]
+    web.pages[macro.FRED_URL] = make_observations(days)
+
+    started = time.perf_counter()
+    [result] = run_load(con, fake, ["vix"])
+
+    assert time.perf_counter() - started < 3
+    assert result.rows_added == 4000
+
+
+def test_load_keeps_the_last_value_when_a_date_repeats(
+    con: duckdb.DuckDBPyConnection, fake: Client, web: Web
+):
+    web.pages[macro.FRED_URL] = make_observations([dt.date(2024, 6, 3), dt.date(2024, 6, 3)])
+
+    [result] = run_load(con, fake, ["vix"])
+
+    assert result.rows_total == 1
+    assert macro.get_value(con, "vix").value == 1
 
 
 def fail_ten_year(request: httpx.Request) -> bytes | httpx.Response:

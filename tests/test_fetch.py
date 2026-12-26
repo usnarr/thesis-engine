@@ -13,6 +13,8 @@ from thesischeck.config import Config, ConfigError
 Handler = Callable[[httpx.Request], httpx.Response]
 START = datetime(2026, 1, 5, 12, 0, tzinfo=UTC)
 PUBLIC_IP = "93.184.216.34"
+BAD_HOST_URLS = ["http://" + "a" * 64 + ".com/", "http://a..com/"]
+INVALID_URLS = [*BAD_HOST_URLS, "http://[::1"]
 
 
 class Fakes:
@@ -215,6 +217,31 @@ class TestCache:
         assert (guarded.cache_hit, again.cache_hit) == (False, True)
         assert len(fakes.requests) == 2
 
+    def test_fetched_at_is_the_time_of_the_fetch_when_response_comes_from_cache(
+        self, config: Config
+    ):
+        client, fakes = setup(config)
+
+        first = client.get("https://example.com/a", source="test")
+        fakes.day += timedelta(hours=2)
+        second = client.get("https://example.com/a", source="test")
+
+        assert second.cache_hit is True
+        assert first.fetched_at == second.fetched_at == datetime(2026, 1, 5, 12, 0)
+
+    def test_sends_again_when_get_header_differs(self, config: Config):
+        client, fakes = setup(
+            config, lambda request: httpx.Response(200, text=request.headers["Accept"])
+        )
+
+        bodies = [
+            client.get("https://example.com/a", source="test", headers={"Accept": accept}).content
+            for accept in ("text/html", "application/json", "text/html")
+        ]
+
+        assert bodies == [b"text/html", b"application/json", b"text/html"]
+        assert len(fakes.requests) == 2
+
 
 class TestSecretParams:
     def test_secret_stays_out_of_key_log_and_cache_when_param_is_secret(
@@ -348,6 +375,25 @@ class TestRetry:
             )
 
         assert len(fakes.requests) == 4
+        assert "SECRET" not in str(caught.value)
+        assert caught.value.__cause__ is None
+        assert caught.value.__context__ is None
+
+    def test_raises_refused_without_secret_when_body_does_not_decode(self, config: Config):
+        def handler(request: httpx.Request) -> httpx.Response:
+            headers = {"Content-Encoding": "gzip"}
+            return httpx.Response(200, headers=headers, content=iter([b"not gzip"]))
+
+        client, _ = setup(config, handler)
+
+        with pytest.raises(fetch.Refused, match="network error: DecodingError") as caught:
+            client.get(
+                "https://example.com/a",
+                source="test",
+                params={"api_key": "SECRET"},
+                secret_params=("api_key",),
+            )
+
         assert "SECRET" not in str(caught.value)
         assert caught.value.__cause__ is None
         assert caught.value.__context__ is None
@@ -524,6 +570,7 @@ class TestPublicOnly:
             "http://[::ffff:127.0.0.1]/",
             "http://0.0.0.0/",
             "http://224.0.0.1/",
+            "http://[fec0::1]/",
             "http://private.test/",
             "http://link-local.test/",
         ],
@@ -579,6 +626,37 @@ class TestPublicOnly:
             client.get(url, source="web", public_only=True)
 
         assert fakes.requests == []
+
+    @pytest.mark.parametrize("url", INVALID_URLS)
+    def test_refuses_without_request_when_url_is_invalid(self, config: Config, url: str):
+        client, fakes = setup(config, resolve=fetch.resolve_host)
+
+        with pytest.raises(fetch.Refused):
+            client.get(url, source="web", public_only=True)
+
+        assert fakes.requests == []
+
+    @pytest.mark.parametrize("url", BAD_HOST_URLS)
+    def test_refuses_at_the_hop_when_redirect_host_is_invalid(self, config: Config, url: str):
+        client, fakes = setup(config, redirects({"/a": url}))
+
+        with pytest.raises(fetch.Refused):
+            client.get("https://example.com/a", source="web")
+
+        assert len(fakes.requests) == 1
+
+    def test_sends_no_cookie_when_two_hosts_share_an_address(self, config: Config):
+        client, fakes = setup(
+            config,
+            lambda request: httpx.Response(200, headers={"Set-Cookie": "sid=1; Path=/"}),
+            hosts={"one.test": [PUBLIC_IP], "two.test": [PUBLIC_IP]},
+        )
+
+        client.get("http://one.test/", source="web", public_only=True)
+        client.get("http://two.test/", source="web", public_only=True)
+
+        assert [request.url.host for request in fakes.requests] == [PUBLIC_IP, PUBLIC_IP]
+        assert "cookie" not in fakes.requests[1].headers
 
     def test_connects_to_checked_address_when_public_only(self, config: Config):
         client, fakes = setup(config, hosts={"example.com": [PUBLIC_IP]})
@@ -725,8 +803,25 @@ class TestMessages:
         with pytest.raises(fetch.Refused, match=reason):
             client.get(url, source="test")
 
+    def test_refusal_hides_user_info_and_query_when_url_does_not_parse(self, config: Config):
+        client, _ = setup(config)
+
+        with pytest.raises(fetch.Refused) as caught:
+            client.get("http://user:pw@[::1?key=K1", source="test", secret_params=("key",))
+
+        assert not any(secret in str(caught.value) for secret in ("user", "pw", "K1"))
+
 
 class TestPost:
+    @pytest.mark.parametrize("url", INVALID_URLS)
+    def test_refuses_without_request_when_post_url_is_invalid(self, config: Config, url: str):
+        client, fakes = setup(config)
+
+        with pytest.raises(fetch.Refused):
+            client.post(url, source="s", json={"q": "a"})
+
+        assert fakes.requests == []
+
     def test_sends_again_when_post_body_differs(self, config: Config):
         client, fakes = setup(config)
 

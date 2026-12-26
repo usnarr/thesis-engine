@@ -41,6 +41,7 @@ class Limits(Section):
     max_steps: int = 8
     max_cost_usd: float = 0.50
     max_tokens: int = 200_000
+    timeout_s: float = 120.0
 
 
 class Edgar(Section):
@@ -124,9 +125,13 @@ class Config(BaseModel):
 
 
 def normalise_model(model: str) -> str:
-    """Reduce a model string to the model it names: no case, no provider route, no date."""
+    """Reduce a model string to the model it names.
+
+    Drop the case, the provider route, the Bedrock vendor and revision, and a date or `latest`.
+    """
     name = model.strip().lower().rsplit("/", 1)[-1]
-    return re.sub(r"[-@]\d{8}$", "", name)
+    name = re.sub(r"^(?:[a-z-]+\.)+|-v\d+:\d+$", "", name)
+    return re.sub(r"[-@](?:\d{8}|\d{4}-\d{2}-\d{2}|latest)$", "", name)
 
 
 def find_config_path(path: Path | None = None) -> Path:
@@ -142,12 +147,12 @@ def load_config(path: Path | None = None) -> Config:
     config_path = find_config_path(path)
     if not config_path.is_file():
         raise ConfigError(f"Config file not found: {config_path}")
-    raw = tomllib.loads(config_path.read_text(encoding="utf-8"))
     base = config_path.parent
-    for key in ("store_path", "cache_path", "phoenix_dir"):
-        if key in raw and not Path(raw[key]).is_absolute():
-            raw[key] = base / raw[key]
     try:
+        raw = tomllib.loads(config_path.read_text(encoding="utf-8"))
+        for key in ("store_path", "cache_path", "phoenix_dir"):
+            if key in raw and not Path(raw[key]).is_absolute():
+                raw[key] = base / raw[key]
         return Config.model_validate(raw)
     except ValueError as error:
         raise ConfigError(f"Invalid config {config_path}: {error}") from error

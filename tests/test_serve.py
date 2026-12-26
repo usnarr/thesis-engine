@@ -1,9 +1,11 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import duckdb
 import pytest
-from fastapi import APIRouter
+import uvicorn
+from fastapi import APIRouter, FastAPI
 from fastapi.testclient import TestClient
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
@@ -162,7 +164,38 @@ class TestRouterModules:
         assert response.json() == {"slice": True}
 
 
+class TestServe:
+    def test_answers_parallel_first_requests_when_store_is_new(
+        self, config: Config, monkeypatch: pytest.MonkeyPatch
+    ):
+        tables: list[str] = []
+        codes: list[int] = []
+
+        def request_in_parallel(app: FastAPI, **kwargs) -> None:
+            with duckdb.connect(str(config.store_path)) as con:
+                tables.extend(row[0] for row in con.execute("SHOW TABLES").fetchall())
+            client = TestClient(app, raise_server_exceptions=False)
+            with ThreadPoolExecutor(8) as pool:
+                responses = pool.map(lambda _: client.get("/runs"), range(8))
+                codes.extend(response.status_code for response in responses)
+
+        monkeypatch.setattr(uvicorn, "run", request_in_parallel)
+
+        serve.serve(config)
+
+        assert "runs" in tables
+        assert codes == [200] * 8
+
+
 class TestLockedStore:
+    def test_names_the_fault_when_store_file_is_corrupt(self, client: TestClient, config: Config):
+        config.store_path.write_bytes(b"garbage" * 2000)
+
+        response = client.get("/runs")
+
+        assert response.status_code == 503
+        assert "not a valid DuckDB database file" in response.json()["detail"]
+
     def test_returns_503_with_detail_when_store_is_in_use(
         self, client: TestClient, monkeypatch: pytest.MonkeyPatch
     ):

@@ -11,7 +11,7 @@ from rows import CIK
 from typer.testing import CliRunner, Result
 from web import Web, get_facts_url
 
-from thesischeck import cli, cli_facts, companies, facts, fetch, macro, prices, serve, store
+from thesischeck import cli, cli_facts, companies, facts, fetch, macro, prices, serve
 from thesischeck.api_facts import LoadSourceName
 from thesischeck.companies import LoadResult
 from thesischeck.config import load_config
@@ -59,13 +59,6 @@ def run(runner: CliRunner, config_file: Path, *args: str) -> Result:
     )
 
 
-def lock_store(monkeypatch: pytest.MonkeyPatch) -> None:
-    def connect(path: Path) -> duckdb.DuckDBPyConnection:
-        raise duckdb.IOException(f'IO Error: Could not set lock on file "{path}"')
-
-    monkeypatch.setattr(store, "connect", connect)
-
-
 def make_api(handler: Any) -> httpx.Client:
     return httpx.Client(base_url="http://api.test", transport=httpx.MockTransport(handler))
 
@@ -101,6 +94,8 @@ class TestFactsCommand:
             assert title in result.output
         assert "millions" in result.output
         assert "Diluted EPS (USD/shares)" in result.output
+        assert "Diluted weighted average shares (millions)" in result.output
+        assert "(shares)" not in result.output
         assert "2.45" in result.output
         assert "n/a missing_input" in result.output
 
@@ -343,14 +338,14 @@ class TestLoadCommand:
         assert len(result.output.strip().splitlines()) == 2
 
     def test_exits_1_with_one_line_when_store_is_in_use(
-        self, runner: CliRunner, config_file: Path, monkeypatch: pytest.MonkeyPatch
+        self, runner: CliRunner, config_file: Path, locked_store
     ):
-        lock_store(monkeypatch)
-
         result = run(runner, config_file, "load", "TEST", "--facts")
 
+        [line] = result.output.strip().splitlines()
         assert result.exit_code == 1
-        assert result.output.strip() == "the store is in use by another tc process"
+        assert line.startswith("the store is in use by another tc process")
+        assert "Could not set lock on file" in line
 
     def test_loads_through_api_when_server_runs(
         self, runner: CliRunner, config_file: Path, source: Web, monkeypatch: pytest.MonkeyPatch
@@ -421,14 +416,25 @@ class TestLoadThroughApi:
     "args", [("facts", "TEST"), ("prices", "TEST"), ("macro", "us10y"), ("coverage", "TEST")]
 )
 def test_read_command_exits_1_with_one_line_when_store_is_in_use(
-    runner: CliRunner, config_file: Path, monkeypatch: pytest.MonkeyPatch, args: tuple[str, ...]
+    runner: CliRunner, config_file: Path, locked_store, args: tuple[str, ...]
 ):
-    lock_store(monkeypatch)
-
     result = run(runner, config_file, *args)
 
+    [line] = result.output.strip().splitlines()
     assert result.exit_code == 1
-    assert result.output.strip() == "the store is in use by another tc process"
+    assert line.startswith("the store is in use by another tc process")
+    assert "Could not set lock on file" in line
+
+
+def test_read_command_names_the_fault_when_store_file_is_corrupt(
+    runner: CliRunner, config_file: Path
+):
+    load_config(config_file).store_path.write_bytes(b"garbage" * 2000)
+
+    result = run(runner, config_file, "macro", "us10y")
+
+    assert result.exit_code == 1
+    assert "not a valid DuckDB database file" in result.output
 
 
 class TestPricesCommand:

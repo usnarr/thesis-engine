@@ -1,11 +1,14 @@
 import datetime as dt
 import json
+from collections.abc import Callable
 from typing import Any
 
 import duckdb
 import httpx
 import pandas as pd
 import pytest
+import yfinance
+from curl_cffi import requests
 from rows import read_price_frame
 from web import Web
 
@@ -55,6 +58,71 @@ def loaded(
     source.frames.append(read_price_frame())
     prices.load(con, log_client, ["TEST"])
     return con
+
+
+Answer = Callable[[dict[str, Any]], tuple[int, dict[str, Any]]]
+UNKNOWN = {"code": "Not Found", "description": "No data found, symbol may be delisted"}
+
+
+def break_network(params: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    raise requests.exceptions.ConnectionError("connection refused")
+
+
+def break_bars(params: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    """Answer the time zone request, and fail the request for the bars."""
+    if "period1" in params:
+        return break_network(params)
+    meta = {"exchangeTimezoneName": "America/New_York"}
+    return 200, {"chart": {"result": [{"meta": meta}], "error": None}}
+
+
+def answer_one_bar(params: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    meta = {
+        "instrumentType": "EQUITY",
+        "exchangeTimezoneName": "America/New_York",
+        "currency": "USD",
+        "validRanges": ["1d"],
+    }
+    quote = {"open": [1.0], "high": [1.0], "low": [1.0], "close": [1.0], "volume": [1]}
+    bar = {"meta": meta, "timestamp": [1717421400], "indicators": {"quote": [quote]}}
+    return 200, {"chart": {"result": [bar], "error": None}}
+
+
+def answer_unknown(params: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    return 404, {"chart": {"result": None, "error": UNKNOWN}}
+
+
+def answer_unknown_with_time_zone(params: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    """Answer the time zone request, and report no data for the bars."""
+    return answer_unknown(params) if "period1" in params else break_bars(params)
+
+
+@pytest.fixture
+def yahoo(monkeypatch: pytest.MonkeyPatch) -> Callable[[Answer], None]:
+    """Return a function that answers the HTTP requests of yfinance.
+
+    yfinance has a session singleton, caches on disk and a counter for its time zone fallback.
+    The fixture replaces them, so a test neither reads nor leaves state.
+    """
+    monkeypatch.setattr(yfinance.data.SingletonMeta, "_instances", {})
+    monkeypatch.setattr(yfinance.cache._TzCacheManager, "_tz_cache", yfinance.cache._TzCacheDummy())
+    monkeypatch.setattr(
+        yfinance.cache._CookieCacheManager, "_Cookie_cache", yfinance.cache._CookieCacheDummy()
+    )
+    monkeypatch.setattr("yfinance.base._tz_info_fetch_ctr", 2)
+
+    def install(answer: Answer) -> None:
+        def request(session: object, method: str, url: str, **kwargs: Any) -> requests.Response:
+            response = requests.Response()
+            response.url = url
+            if "/v8/finance/chart/" in url:
+                response.status_code, body = answer(kwargs["params"])
+                response.content = json.dumps(body).encode()
+            return response
+
+        monkeypatch.setattr(requests.Session, "request", request)
+
+    return install
 
 
 def closes(con: duckdb.DuckDBPyConnection, **kwargs: Any) -> dict[dt.date, float]:
@@ -285,6 +353,37 @@ class TestLoad:
 
         assert (broken.rows_added, broken.warnings) == (0, ["error:download_error"])
         assert (loaded.rows_added, loaded.warnings) == (10, [])
+
+    @pytest.mark.parametrize("answer", [break_network, break_bars])
+    def test_returns_download_error_when_network_of_yfinance_fails(
+        self, con, yahoo, log_client, answer: Answer
+    ):
+        yahoo(answer)
+
+        [result] = prices.load(con, log_client, ["TEST"])
+
+        assert result.warnings == ["error:download_error"]
+
+    def test_returns_download_error_when_only_the_time_zone_request_fails(
+        self, con, yahoo, log_client
+    ):
+        answers = iter([break_network, answer_one_bar])
+        yahoo(lambda params: next(answers)(params))
+
+        [result] = prices.load(con, log_client, ["TEST"])
+
+        assert result.warnings == ["error:download_error"]
+        assert list(answers) == []
+
+    @pytest.mark.parametrize("answer", [answer_unknown, answer_unknown_with_time_zone])
+    def test_warns_no_data_when_yahoo_does_not_know_the_symbol(
+        self, con, yahoo, log_client, answer: Answer
+    ):
+        yahoo(answer)
+
+        [result] = prices.load(con, log_client, ["NOSUCH"])
+
+        assert result.warnings == ["no_data"]
 
     def test_returns_offline_miss_without_download_when_client_is_offline(
         self, con, source, cfg: Config

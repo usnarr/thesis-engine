@@ -135,7 +135,7 @@ def _try(
         total += term.sign * part.value
         ids += [i for i in part.ids if i not in ids]
         warnings += [w for w in part.warnings if w not in warnings]
-    return _Hit(total, ids, warnings) if ids else None
+    return _Hit(total, ids, warnings)
 
 
 def _try_term(

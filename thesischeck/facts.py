@@ -495,7 +495,8 @@ def write_load(
     dropped: dict[str, int],
 ) -> None:
     con.execute(
-        "INSERT INTO loads VALUES ('facts', ?, ?, ?, ?) ON CONFLICT (source, \"key\") "
+        'INSERT INTO loads (source, "key", loaded_at, rows_total, dropped) '
+        "VALUES ('facts', ?, ?, ?, ?) ON CONFLICT (source, \"key\") "
         "DO UPDATE SET loaded_at = excluded.loaded_at, rows_total = excluded.rows_total, "
         "dropped = excluded.dropped",
         [ticker, client.now(), total, json.dumps(dropped)],
@@ -598,7 +599,7 @@ def build_records(
             dropped["unit"] += 1
         else:
             mapped.append(row)
-    windows = periods.find_windows(rows)
+    windows = periods.find_windows(mapped)
     labeled: list[tuple[periods.Row, int, FiscalPeriod | None]] = []
     covers: list[periods.Row] = []
     reports: dict[str, tuple[dt.date, int]] = {}
@@ -623,24 +624,24 @@ def build_records(
     for row, fiscal_year, fiscal_period in labeled:
         metric, rank = index[row.tag]
         fact_id = make_fact_id(cik, row)
-        records.setdefault(
+        if fact_id in records:
+            dropped["duplicate_fact"] += 1
+            continue
+        records[fact_id] = (
             fact_id,
-            (
-                fact_id,
-                cik,
-                metric,
-                row.tag,
-                rank,
-                row.value,
-                row.unit,
-                row.start,
-                row.end,
-                fiscal_year,
-                fiscal_period,
-                row.form,
-                row.filed,
-                row.accession,
-            ),
+            cik,
+            metric,
+            row.tag,
+            rank,
+            row.value,
+            row.unit,
+            row.start,
+            row.end,
+            fiscal_year,
+            fiscal_period,
+            row.form,
+            row.filed,
+            row.accession,
         )
     return list(records.values()), dropped
 
@@ -667,6 +668,7 @@ def make_fact_id(cik: str, row: "periods.Row") -> str:
 
 
 def insert_facts(con: duckdb.DuckDBPyConnection, records: list[tuple[Any, ...]]) -> None:
+    """Add the records. A stored fact keeps its value and takes the labels of its record."""
     if not records:
         return
     frame = pd.DataFrame(records, columns=FACT_COLUMNS).astype(
@@ -676,7 +678,12 @@ def insert_facts(con: duckdb.DuckDBPyConnection, records: list[tuple[Any, ...]])
     columns = [f"CAST({c} AS DATE)" if c in dates else c for c in FACT_COLUMNS]
     con.register("new_facts", frame)
     try:
-        con.execute(f"INSERT OR IGNORE INTO facts SELECT {', '.join(columns)} FROM new_facts")
+        con.execute(
+            f"INSERT INTO facts ({', '.join(FACT_COLUMNS)}) "
+            f"SELECT {', '.join(columns)} FROM new_facts ON CONFLICT (fact_id) "
+            "DO UPDATE SET metric = excluded.metric, entry_rank = excluded.entry_rank, "
+            "fiscal_year = excluded.fiscal_year, fiscal_period = excluded.fiscal_period"
+        )
     finally:
         con.unregister("new_facts")
 
@@ -703,8 +710,19 @@ def read_facts(
         params.append(as_of)
     rows = store.fetch_dicts(con, sql, params)
     if not rows and count_facts(con, company.cik)[0] == 0:
-        raise NotLoaded("facts", company.ticker)
+        raise make_not_loaded(con, company.ticker)
     return [Fact.model_validate({**row, "ticker": company.ticker}) for row in rows]
+
+
+def make_not_loaded(con: duckdb.DuckDBPyConnection, ticker: str) -> NotLoaded:
+    """Return the error for a ticker without facts. If a load ran, the message names it."""
+    row = con.execute(
+        "SELECT loaded_at, dropped FROM loads WHERE source = 'facts' AND \"key\" = ?", [ticker]
+    ).fetchone()
+    if row is None:
+        return NotLoaded("facts", ticker)
+    reason = f"the facts load of {row[0]:%Y-%m-%d} stored no rows, dropped {row[1]}"
+    return NotLoaded("facts", ticker, reason=reason)
 
 
 def order_fact(fact: Fact) -> tuple[dt.date, str, dt.date, str, dt.date]:
@@ -1007,7 +1025,7 @@ def make_annual(
     return result
 
 
-def sum_quarters(view: View, quarters: list[Value], kind: str) -> Value:
+def sum_quarters(view: View, quarters: list[Value], kind: Kind) -> Value:
     """Return `periods.sum_ttm` of `quarters`, checked for splits between the input filings.
 
     A None result keeps the warnings of every input quarter.
@@ -1019,7 +1037,7 @@ def sum_quarters(view: View, quarters: list[Value], kind: str) -> Value:
     return total.model_copy(update={"warnings": warnings})
 
 
-def check_splits(view: View, value: Value, kind: str) -> Value:
+def check_splits(view: View, value: Value, kind: Kind) -> Value:
     known = [view.by_id[i].known_at for i in value.ids if i in view.by_id]
     return periods.check_splits(value, known, view.splits, kind)
 

@@ -167,7 +167,8 @@ def naive_utc(value: datetime | None) -> datetime | None:
 
 def insert_run(con: duckdb.DuckDBPyConnection, run: Run) -> None:
     con.execute(
-        "INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO runs (run_id, kind, thesis_id, status, started_at, finished_at, trace_id, "
+        "error) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         [
             run.run_id,
             run.kind,
@@ -202,23 +203,24 @@ def reopen_run(con: duckdb.DuckDBPyConnection, run_id: str, trace_id: str) -> No
     )
 
 
+def insert_row(con: duckdb.DuckDBPyConnection, table: str, row: dict[str, Any]) -> None:
+    con.execute(
+        f"INSERT INTO {table} ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})",
+        list(row.values()),
+    )
+
+
 def insert_llm_call(con: duckdb.DuckDBPyConnection, call: LlmCall) -> None:
     row = call.model_dump()
     row["created_at"] = naive_utc(call.created_at)
-    con.execute(
-        f"INSERT INTO llm_calls VALUES ({', '.join('?' * len(row))})",
-        list(row.values()),
-    )
+    insert_row(con, "llm_calls", row)
 
 
 def write_eval(con: duckdb.DuckDBPyConnection, result: EvalResult) -> None:
     row = result.model_dump()
     row["metrics"] = json.dumps(result.metrics)
     row["created_at"] = naive_utc(result.created_at)
-    con.execute(
-        f"INSERT INTO eval_results VALUES ({', '.join('?' * len(row))})",
-        list(row.values()),
-    )
+    insert_row(con, "eval_results", row)
 
 
 def fetch_dicts(con: duckdb.DuckDBPyConnection, sql: str, params: list[Any]) -> list[dict]:

@@ -50,6 +50,43 @@ def add_revenue_tag(document: dict[str, Any], concept: str, value: float) -> Non
     document["facts"]["us-gaap"][concept] = {"units": {"USD": [item]}}
 
 
+def make_item(start: str, end: str, value: float, form: str, filed: str) -> dict[str, Any]:
+    """Return a row that a company with calendar fiscal years files on `filed`."""
+    annual = form.startswith("10-K")
+    year = int(filed[:4])
+    return {
+        "start": start,
+        "end": end,
+        "val": value,
+        "accn": f"filed-{filed}",
+        "fy": year - 1 if annual else year,
+        "fp": "FY" if annual else "Q1",
+        "form": form,
+        "filed": filed,
+    }
+
+
+def add_item(document: dict[str, Any], tag: str, item: dict[str, Any], unit: str = "USD") -> None:
+    taxonomy, concept = tag.split(":")
+    concepts = document["facts"].setdefault(taxonomy, {})
+    units = concepts.setdefault(concept, {"units": {}})["units"]
+    units.setdefault(unit, []).append(item)
+
+
+def make_calendar_document(last_year: int) -> dict[str, Any]:
+    """Return a document with revenue of 100 per quarter from 2022 to `last_year`."""
+    document: dict[str, Any] = {"facts": {}}
+    for year in range(2022, last_year + 1):
+        for end, value, form, filed in (
+            (f"{year}-03-31", 100.0, "10-Q", f"{year}-04-25"),
+            (f"{year}-06-30", 200.0, "10-Q", f"{year}-07-25"),
+            (f"{year}-09-30", 300.0, "10-Q", f"{year}-10-25"),
+            (f"{year}-12-31", 400.0, "10-K", f"{year + 1}-02-25"),
+        ):
+            add_item(document, TAGS["revenue"], make_item(f"{year}-01-01", end, value, form, filed))
+    return document
+
+
 @pytest.fixture
 def sec(source: Web, cfg: Config, con: duckdb.DuckDBPyConnection) -> Client:
     set_document(source, build_document())
@@ -134,6 +171,84 @@ class TestLoad:
         [result] = facts.load(con, sec, ["TEST"])
 
         assert result.dropped == {"no_period": 1}
+
+    def test_keeps_fiscal_years_when_unmapped_row_spans_the_next_year(self, con, source, sec):
+        document = make_calendar_document(2025)
+        outlook = make_item("2025-01-01", "2025-12-31", 1.0, "10-K", "2025-02-25")
+        add_item(document, TAGS["other_income"], outlook)
+        set_document(source, document)
+
+        facts.load(con, sec, ["TEST"])
+        annual = facts.get_series(con, "TEST", "revenue", freq="annual")
+
+        assert [v.fiscal_label for v in annual] == ["FY2022", "FY2023", "FY2024", "FY2025"]
+        assert facts.ttm(con, "TEST", "revenue").value == 400
+
+    def test_labels_q1_of_open_year_when_unmapped_row_spans_twelve_other_months(
+        self, con, source, sec
+    ):
+        document = make_calendar_document(2024)
+        first = make_item("2025-01-01", "2025-03-31", 110.0, "10-Q", "2025-04-25")
+        add_item(document, TAGS["revenue"], first)
+        rolling = make_item("2024-04-01", "2025-03-31", 1.0, "10-K/A", "2025-04-30")
+        add_item(document, TAGS["other_income"], rolling)
+        set_document(source, document)
+
+        [result] = facts.load(con, sec, ["TEST"])
+        latest = facts.get_series(con, "TEST", "revenue", n=1)
+
+        assert result.dropped == {"tag": 1}
+        assert [(v.fiscal_label, v.value) for v in latest] == [("FY2025Q1", 110.0)]
+
+    def test_adds_no_quarter_when_10k_reports_51_days_of_the_next_year(self, con, source, sec):
+        document = make_calendar_document(2024)
+        buybacks = make_item("2025-01-01", "2025-02-20", 7.0, "10-K", "2025-02-25")
+        add_item(document, "us-gaap:PaymentsForRepurchaseOfCommonStock", buybacks)
+        cover = make_item("", "2025-02-14", 10.0, "10-K", "2025-02-25")
+        add_item(document, TAGS["shares_outstanding"], cover, "shares")
+        set_document(source, document)
+
+        [result] = facts.load(con, sec, ["TEST"])
+        [shares] = facts.get_series(con, "TEST", "shares_outstanding", n=1)
+
+        assert result.dropped == {"no_period": 1}
+        assert (shares.fiscal_label, shares.value) == ("FY2024Q4", 10.0)
+        assert facts.ttm(con, "TEST", "revenue").value == 400
+
+    def test_corrects_labels_and_adds_no_rows_when_stored_labels_are_stale(self, loaded, sec):
+        before = facts.get_facts(loaded, "TEST", vintages=True)
+        ranks = loaded.execute("SELECT fact_id, entry_rank FROM facts ORDER BY fact_id").fetchall()
+        loaded.execute(
+            "UPDATE facts SET metric = 'cash', entry_rank = 9, fiscal_year = 1999, "
+            "fiscal_period = 'H1'"
+        )
+
+        [result] = facts.load(loaded, sec, ["TEST"])
+
+        assert result.rows_added == 0
+        assert facts.get_facts(loaded, "TEST", vintages=True) == before
+        assert (
+            loaded.execute("SELECT fact_id, entry_rank FROM facts ORDER BY fact_id").fetchall()
+            == ranks
+        )
+
+    def test_counts_second_value_when_one_filing_reports_two_for_a_period(self, con, source, sec):
+        other = Line("cfo", "q1_2025", "2024-02-01", "2024-04-30", 31.0)
+        set_document(source, make_document([*TEST_LINES, other]))
+
+        [result] = facts.load(con, sec, ["TEST"])
+        [first] = facts.get_facts(con, "TEST", ["cfo"], end=D(2024, 4, 30), vintages=True)
+
+        assert result.dropped == {"duplicate_fact": 1}
+        assert first.value == 30.0
+
+    @pytest.mark.parametrize("table", ["facts", "loads"])
+    def test_stores_rows_when_table_has_an_extra_column(self, con, sec, table: str):
+        con.execute(f"ALTER TABLE {table} ADD COLUMN note VARCHAR")
+
+        [result] = facts.load(con, sec, ["TEST"])
+
+        assert result.rows_added > 0
 
     def test_labels_periods_from_dates_when_rows_are_loaded(self, loaded):
         found = facts.get_facts(loaded, "TEST", vintages=True)
@@ -333,6 +448,19 @@ class TestFacts:
         with pytest.raises(facts.NotLoaded):
             facts.get_facts(loaded, "OTHER")
 
+    def test_names_the_empty_load_when_the_load_stored_no_rows(self, con, source, sec):
+        odd = Line("cfo", "q3_2025", "2024-03-15", "2024-09-20", 1.0)
+        set_document(source, make_document([odd]))
+        facts.load(con, sec, ["TEST"])
+
+        with pytest.raises(facts.NotLoaded) as error:
+            facts.get_facts(con, "TEST")
+
+        assert str(error.value) == (
+            "no facts data for TEST: the facts load of 2026-01-05 stored no rows, "
+            'dropped {"no_period": 1}'
+        )
+
     def test_raises_unknown_ticker_when_ticker_is_not_known(self, loaded):
         with pytest.raises(facts.UnknownTicker):
             facts.get_facts(loaded, "ZZZZ")
@@ -439,6 +567,37 @@ class TestQuarters:
 
         assert get_numbers(found["cash"]) == [None, None, None, 45, 50, 55, 60, 65]
         assert get_numbers(found["shares_outstanding"])[4:] == [10.1, None, None, 10.3]
+
+    @pytest.mark.parametrize(
+        ("costs", "label", "expected"),
+        [
+            ([("02-01", "04-30", 40.0), ("02-01", "07-31", 90.0)], "FY2025Q2", 70.0),
+            (
+                [("02-01", "04-30", 40.0), ("05-01", "07-31", 50.0), ("02-01", "10-31", 130.0)],
+                "FY2025Q3",
+                90.0,
+            ),
+        ],
+    )
+    def test_derives_gross_profit_when_quarter_has_revenue_but_only_ytd_cost(
+        self,
+        con,
+        source,
+        sec,
+        costs: list[tuple[str, str, float]],
+        label: str,
+        expected: float,
+    ):
+        document = build_document(restated=None)
+        for start, end, value in costs:
+            item = make_item(f"2024-{start}", f"2024-{end}", value, "10-Q", "2024-11-20")
+            add_item(document, "us-gaap:CostOfRevenue", item)
+        set_document(source, document)
+        facts.load(con, sec, ["TEST"])
+
+        found = facts.get_quarters(con, "TEST", ["gross_profit"])["gross_profit"]
+
+        assert {v.fiscal_label: v.value for v in found}[label] == expected
 
     def test_marks_split_when_split_date_lies_between_inputs(self, loaded):
         loaded.execute("INSERT INTO splits VALUES ('TEST', ?, 10.0)", [D(2024, 9, 15)])
