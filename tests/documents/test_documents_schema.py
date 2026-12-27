@@ -163,16 +163,26 @@ class TestConstraints:
 
         assert read_rows(con, "notes") == [note_row]
 
-    def test_insert_fails_when_document_has_a_stored_sha256(self, con, filing):
+    def test_insert_keeps_both_documents_when_an_upload_has_the_bytes_of_a_filing(
+        self, con, filing
+    ):
         row = to_row(filing)
-        other = {**row, "doc_id": "other", "sha256": "0" * 64}
+        upload = {**row, "doc_id": "upload-0000000000000000", "private": True}
         store.insert_row(con, "documents", row)
-        store.insert_row(con, "documents", other)
+        store.insert_row(con, "documents", upload)
+
+        assert sorted(read_rows(con, "documents"), key=lambda r: r["doc_id"]) == sorted(
+            [row, upload], key=lambda r: r["doc_id"]
+        )
+
+    def test_insert_fails_when_document_has_a_stored_doc_id(self, con, filing):
+        row = to_row(filing)
+        store.insert_row(con, "documents", row)
 
         with pytest.raises(duckdb.ConstraintException):
-            store.insert_row(con, "documents", {**row, "doc_id": "third"})
+            store.insert_row(con, "documents", {**row, "sha256": "0" * 64})
 
-        assert len(read_rows(con, "documents")) == 2
+        assert read_rows(con, "documents") == [row]
 
 
 class TestRoundTrip:

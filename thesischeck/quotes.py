@@ -75,12 +75,11 @@ def check_quote(
     quote: str,
     source: str,
     numbers: Sequence[NumberClaim] = (),
-    stated: Sequence[str] = (),
     min_chars: int = 20,
 ) -> QuoteCheck:
     """Check the quote against `source`, then the numbers against the quote.
 
-    Each claim in `numbers` and each number in a `stated` text must match a number of the quote.
+    Each claim in `numbers` must match a number of the quote.
     `min_chars` applies to the normalised quote. The result holds the first failure.
     """
     raise NotImplementedError

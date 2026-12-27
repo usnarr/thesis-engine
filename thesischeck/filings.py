@@ -19,7 +19,7 @@ CREATE TABLE IF NOT EXISTS documents (
     period_end DATE,
     known_at DATE NOT NULL,
     private BOOLEAN NOT NULL,
-    sha256 VARCHAR NOT NULL UNIQUE,
+    sha256 VARCHAR NOT NULL,
     chars INTEGER NOT NULL,
     fetched_at TIMESTAMP NOT NULL
 );
@@ -67,7 +67,8 @@ def add_document(
 ) -> Document:
     """Store an uploaded file with its passages.
 
-    Return the stored document when a file with the same bytes exists.
+    Return the stored upload when an upload with the same bytes exists.
+    A filing with the same bytes does not count.
     `known_at` defaults to the upload date.
     """
     raise NotImplementedError

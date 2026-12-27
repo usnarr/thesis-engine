@@ -16,7 +16,7 @@ SIGNATURES = {
     ),
     "quotes.check_quote": (
         "(quote: str, source: str, numbers: Sequence[NumberClaim] = (), "
-        "stated: Sequence[str] = (), min_chars: int = 20) -> QuoteCheck"
+        "min_chars: int = 20) -> QuoteCheck"
     ),
     "quotes.contains_term": "(term: str, text: str) -> bool",
     "filings.fetch": (
