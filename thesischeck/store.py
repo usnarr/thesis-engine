@@ -133,9 +133,19 @@ class RoleUsage(BaseModel):
 def list_table_modules() -> tuple[ModuleType, ...]:
     """Return the slice modules whose `DDL` joins the schema. A slice adds one line here."""
     # Slice modules import store, so they load inside this function, not at the top of the file.
-    from thesischeck import companies, facts, fetch, macro, prices
+    from thesischeck import (
+        companies,
+        digest,
+        facts,
+        fetch,
+        filings,
+        macro,
+        passages,
+        prices,
+        search,
+    )
 
-    return (companies, facts, fetch, macro, prices)
+    return (companies, facts, fetch, macro, prices, filings, passages, search, digest)
 
 
 def connect(path: Path) -> duckdb.DuckDBPyConnection:
@@ -204,8 +214,10 @@ def reopen_run(con: duckdb.DuckDBPyConnection, run_id: str, trace_id: str) -> No
 
 
 def insert_row(con: duckdb.DuckDBPyConnection, table: str, row: dict[str, Any]) -> None:
+    # A record field can be a reserved word, such as `offset`.
+    columns = ", ".join(f'"{name}"' for name in row)
     con.execute(
-        f"INSERT INTO {table} ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})",
+        f"INSERT INTO {table} ({columns}) VALUES ({', '.join('?' * len(row))})",
         list(row.values()),
     )
 

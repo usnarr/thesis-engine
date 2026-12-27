@@ -1,8 +1,10 @@
+import datetime as dt
+import hashlib
 import json
 import socket
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import duckdb
 import httpx
@@ -25,6 +27,10 @@ from web import Web, get_facts_url, get_submissions_url
 from thesischeck import companies, facts, llm, macro, prices, store
 from thesischeck.config import Config, Models
 from thesischeck.demo import fake_models
+
+if TYPE_CHECKING:
+    from thesischeck.filings import Document
+    from thesischeck.passages import Passage
 
 
 @pytest.fixture(autouse=True)
@@ -160,3 +166,61 @@ def stocked(con: duckdb.DuckDBPyConnection, cfg: Config, source: Web) -> duckdb.
     prices.load(con, client, ["TEST"])
     macro.load(con, client, ["us10y"])
     return con
+
+
+@pytest.fixture
+def filing_text() -> str:
+    return (
+        "Item 1. Business\n\n"
+        "Test Corp sells chips to café owners.\n\n"
+        "Item 7. Results\n\n"
+        "Revenue for fiscal 2025 was $43.0 billion, up 12% from a year ago.\n\n"
+        "Segment | Revenue\nCompute | 30.0\nNetworking | 13.0"
+    )
+
+
+@pytest.fixture
+def filing(filing_text: str) -> "Document":
+    from thesischeck.filings import Document
+
+    return Document(
+        doc_id="0000000001-26-000001",
+        ticker="TEST",
+        doc_type="10-K",
+        title="Test Corp annual report",
+        url="https://www.sec.gov/Archives/edgar/data/1/000000000126000001/test.htm",
+        period_end=dt.date(2025, 12, 31),
+        known_at=dt.date(2026, 2, 20),
+        private=False,
+        sha256=hashlib.sha256(filing_text.encode()).hexdigest(),
+        chars=len(filing_text),
+        fetched_at=dt.datetime(2026, 2, 21, 9, 30, tzinfo=dt.UTC),
+    )
+
+
+@pytest.fixture
+def filing_passages(filing: "Document", filing_text: str) -> "list[Passage]":
+    """Return the passages of `filing`: one per section body, then one table."""
+    from thesischeck.passages import Passage
+
+    parts = [
+        ("item_1", "Test Corp sells chips to café owners.", False),
+        ("item_7", "Revenue for fiscal 2025 was $43.0 billion, up 12% from a year ago.", False),
+        ("item_7", "Segment | Revenue\nCompute | 30.0\nNetworking | 13.0", True),
+    ]
+    return [
+        Passage(
+            passage_id=f"{filing.doc_id}#{seq:05d}",
+            ticker=filing.ticker,
+            doc_id=filing.doc_id,
+            doc_type=filing.doc_type,
+            section=section,
+            seq=seq,
+            text=text,
+            offset=filing_text.index(text),
+            is_table=is_table,
+            known_at=filing.known_at,
+            private=filing.private,
+        )
+        for seq, (section, text, is_table) in enumerate(parts)
+    ]
