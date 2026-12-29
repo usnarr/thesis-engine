@@ -29,10 +29,18 @@ def read_json(body: bytes) -> dict[str, Any]:
 def get(client: Client, url: str, *, max_age: timedelta | None = None) -> bytes:
     """Return the body of `url`, sent with `cfg.edgar.user_agent` and the SEC rate limit.
 
-    The body must be a JSON object. Raise `BadBody` if it is not.
     On a cache miss, raise `ConfigError` if the user agent is not set.
     """
-    return client.get(url, source="edgar", max_age=max_age, validate=read_json).content
+    return client.get(url, source="edgar", max_age=max_age).content
+
+
+def get_json(client: Client, url: str, *, max_age: timedelta | None) -> dict[str, Any]:
+    """Return the JSON object at `url`.
+
+    Raise `BadBody` if a fetched body is not one. A bad body is never cached.
+    """
+    body = client.get(url, source="edgar", max_age=max_age, validate=read_json).content
+    return read_json(body)
 
 
 def get_cik(con: duckdb.DuckDBPyConnection, client: Client, ticker: str) -> str:
@@ -56,14 +64,14 @@ def get_company_facts(
     client: Client, cik: str, *, max_age: timedelta | None = timedelta(days=1)
 ) -> dict[str, Any]:
     """Return the parsed company-facts document for `cik`."""
-    return read_json(get(client, FACTS_URL.format(cik=pad_cik(cik)), max_age=max_age))
+    return get_json(client, FACTS_URL.format(cik=pad_cik(cik)), max_age=max_age)
 
 
 def get_submissions(
     client: Client, cik: str, *, max_age: timedelta | None = timedelta(days=1)
 ) -> dict[str, Any]:
     """Return the parsed submissions document for `cik`."""
-    return read_json(get(client, SUBMISSIONS_URL.format(cik=pad_cik(cik)), max_age=max_age))
+    return get_json(client, SUBMISSIONS_URL.format(cik=pad_cik(cik)), max_age=max_age)
 
 
 def read_member(archive: zipfile.ZipFile, cik: str) -> dict[str, Any] | None:
