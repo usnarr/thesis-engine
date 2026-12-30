@@ -28,29 +28,33 @@ EMBED_BATCH = 64
 
 # Both rankings read passages only through `scope`. A word count over the whole table would let a
 # later or a private passage change the order of a search that must not see it.
+# The date and the private flag of the document count too. A passage row that disagrees with its
+# document must not show text that the document hides.
 SCOPE_SQL = """
 WITH scope AS (
-    SELECT passage_id, text FROM passages SEMI JOIN documents USING (doc_id)
-    WHERE ($ticker::VARCHAR IS NULL OR ticker = $ticker)
-      AND ($doc_types::VARCHAR[] IS NULL OR list_contains($doc_types::VARCHAR[], doc_type))
-      AND ($sections::VARCHAR[] IS NULL OR list_contains($sections::VARCHAR[], section))
-      AND ($as_of::DATE IS NULL OR known_at <= $as_of::DATE)
-      AND ($include_private OR NOT private)
+    SELECT p.passage_id, p.text FROM passages p JOIN documents d USING (doc_id)
+    WHERE ($ticker::VARCHAR IS NULL OR p.ticker = $ticker)
+      AND ($doc_types::VARCHAR[] IS NULL OR list_contains($doc_types::VARCHAR[], p.doc_type))
+      AND ($sections::VARCHAR[] IS NULL OR list_contains($sections::VARCHAR[], p.section))
+      AND ($as_of::DATE IS NULL OR greatest(p.known_at, d.known_at) <= $as_of::DATE)
+      AND ($include_private OR NOT (p.private OR d.private))
 )
 """
 
 
-def split_words(value: str) -> str:
+def build_words_sql(value: str) -> str:
     """Return the SQL that splits the SQL expression `value` into its words."""
     return rf"regexp_extract_all(strip_accents(lower({value})), '[\p{{L}}\p{{Nd}}]+')"
 
+
+QUERY_SIZE_SQL = f"SELECT len({build_words_sql('$query')})"
 
 # The sum has an order because a float sum depends on the order of its terms. Without it, equal
 # passages can get scores that differ in the last bit, and the tie does not break by id.
 TEXT_SQL = f"""
 {SCOPE_SQL},
-split AS MATERIALIZED (SELECT passage_id, {split_words("text")} AS words FROM scope),
-query AS (SELECT DISTINCT unnest({split_words("$query")}) AS word),
+split AS MATERIALIZED (SELECT passage_id, {build_words_sql("text")} AS words FROM scope),
+query AS (SELECT DISTINCT unnest({build_words_sql("$query")}) AS word),
 totals AS (SELECT count(*) AS passages, avg(len(words)) AS mean_size FROM split),
 matches AS (
     SELECT passage_id, word, count(*) AS uses
@@ -115,6 +119,13 @@ def can_embed(config: Config) -> bool:
     return config.privacy_mode != "local" or llm.is_local(config, "embed")
 
 
+def list_values(name: str, values: Sequence[str] | None) -> list[str] | None:
+    # A string is a sequence of its characters, so it would pass as a filter that matches nothing.
+    if isinstance(values, str):
+        raise TypeError(f'{name} is the string "{values}". Pass a list of strings.')
+    return None if values is None else list(values)
+
+
 def build_filters(
     ticker: str | None,
     doc_types: Sequence[str] | None,
@@ -125,8 +136,8 @@ def build_filters(
     """Return the parameters of `SCOPE_SQL`."""
     return {
         "ticker": None if ticker is None else clean_ticker(ticker),
-        "doc_types": None if doc_types is None else list(doc_types),
-        "sections": None if sections is None else list(sections),
+        "doc_types": list_values("doc_types", doc_types),
+        "sections": list_values("sections", sections),
         "as_of": as_of,
         "include_private": include_private,
     }
@@ -134,6 +145,9 @@ def build_filters(
 
 def rank_text(con: duckdb.DuckDBPyConnection, query: str, filters: dict[str, Any]) -> list[str]:
     """Return the ids of the passages with a query word, best BM25 score first."""
+    [(size,)] = con.execute(QUERY_SIZE_SQL, {"query": query}).fetchall()
+    if size == 0:
+        return []
     return [row[0] for row in con.execute(TEXT_SQL, {**filters, "query": query}).fetchall()]
 
 
@@ -164,7 +178,10 @@ def rank_vectors(session: llm.Session, query: str, filters: dict[str, Any]) -> l
 def fuse(
     con: duckdb.DuckDBPyConnection, text_ids: list[str], vector_ids: list[str], limit: int
 ) -> list[SearchHit]:
-    """Return the best `limit` hits by reciprocal rank fusion of the two ranked lists."""
+    """Return the best `limit` hits by reciprocal rank fusion of the two ranked lists.
+
+    The passage of a hit is private if its document is, and has the later `known_at` of the two.
+    """
     text_ranks = {passage_id: rank for rank, passage_id in enumerate(text_ids, start=1)}
     vector_ranks = {passage_id: rank for rank, passage_id in enumerate(vector_ids, start=1)}
     scores = {
@@ -178,8 +195,10 @@ def fuse(
     best = sorted(scores, key=lambda passage_id: (-scores[passage_id], passage_id))[:limit]
     rows = store.fetch_dicts(
         con,
-        "SELECT p.*, d.url FROM passages p JOIN documents d USING (doc_id) "
-        "WHERE list_contains(?::VARCHAR[], p.passage_id)",
+        "SELECT p.* REPLACE (p.private OR d.private AS private, "
+        "greatest(p.known_at, d.known_at) AS known_at), d.url "
+        "FROM passages p JOIN documents d USING (doc_id) "
+        "WHERE p.passage_id IN (SELECT unnest(?::VARCHAR[]))",
         [best],
     )
     hits = [
@@ -212,9 +231,9 @@ def find(
     local, every mode falls back to `text`, so the query stays on the machine.
     """
     check_limit(limit)
+    filters = build_filters(ticker, doc_types, sections, as_of, include_private)
     if not query.strip():
         return []
-    filters = build_filters(ticker, doc_types, sections, as_of, include_private)
     if not can_embed(session.config):
         mode = "text"
     text_ids = [] if mode == "vector" else rank_text(session.con, query, filters)
@@ -249,9 +268,10 @@ def index(session: llm.Session, doc_id: str) -> int:
     model = session.config.models.embed
     rows = store.fetch_dicts(
         session.con,
-        "SELECT passage_id, text, private FROM passages "
-        "WHERE doc_id = ? AND (? OR NOT private) AND passage_id NOT IN "
-        "(SELECT passage_id FROM passage_vectors WHERE model = ?) ORDER BY seq",
+        "SELECT p.passage_id, p.text, p.private OR d.private AS private "
+        "FROM passages p JOIN documents d USING (doc_id) "
+        "WHERE p.doc_id = ? AND (? OR NOT (p.private OR d.private)) AND p.passage_id NOT IN "
+        "(SELECT passage_id FROM passage_vectors WHERE model = ?) ORDER BY p.seq",
         [doc_id, llm.is_local(session.config, "embed"), model],
     )
     for batch in batched(rows, EMBED_BATCH):
