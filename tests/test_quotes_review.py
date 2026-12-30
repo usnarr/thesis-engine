@@ -328,3 +328,171 @@ def test_checks_the_numbers_in_time_when_a_number_has_thousands_of_footnote_mark
 
     assert accepted
     assert elapsed < 2
+
+
+@pytest.mark.parametrize("note", ["(b)", "(m)", "401(k)"])
+def test_accepts_a_bare_number_when_the_source_holds_a_lone_letter_in_brackets(note: str):
+    quote = "The company had 52 stores at year end"
+
+    assert is_accepted(quote, "52", source=f"See {note} for the plans. {quote}.")
+
+
+@pytest.mark.parametrize(
+    ("text", "value_text", "scale", "unit"),
+    [
+        ("$1.2, 1.3 and 1.5 billion", "1.5", "billion", "none"),
+        ("1.2 million and 1.5 million dollars", "1.2", "million", "none"),
+        ("43.0 million (EUR)", "43.0", "million", "none"),
+        ("43.0 cents", "43.0", "one", "none"),
+        ("43.0 per 1,000 people", "43.0", "one", "none"),
+        ("43.0 million of dollars", "43.0", "million", "none"),
+        ("$43.0 million and $45.0 million CAD", "43.0", "million", "USD"),
+        ("$5 (or $6 million), up from $4", "5", "one", "USD"),
+        ("43 as much as 45 billion", "43", "one", "none"),
+    ],
+)
+def test_rejects_the_number_when_the_text_after_it_changes_its_unit(
+    text: str, value_text: str, scale: Scale, unit: Unit
+):
+    assert not is_accepted(f"The number for the quarter was {text}", value_text, scale, unit)
+
+
+@pytest.mark.parametrize("digits", ["1 ,234", "1 , 234"])
+def test_rejects_the_last_group_when_a_space_precedes_the_comma(digits: str):
+    assert not is_accepted(f"The number for the quarter was {digits} million", "234", "million")
+
+
+@pytest.mark.parametrize(
+    ("text", "value_text"), [("$43.0 million [1] there", "1"), ("$43.0 (1, 2) billion", "2")]
+)
+def test_rejects_a_footnote_mark_as_a_number_when_it_follows_an_amount(text: str, value_text: str):
+    assert not is_accepted(f"The number for the quarter was {text}", value_text)
+
+
+@pytest.mark.parametrize(
+    ("text", "value_text", "scale", "unit"),
+    [
+        ("pays $5 per thousand units", "5", "one", "USD"),
+        ("won $6 million last year", "6", "million", "USD"),
+        ("won 5 contracts last year", "5", "one", "none"),
+    ],
+)
+def test_accepts_the_number_when_a_scale_or_currency_word_belongs_to_the_sentence(
+    text: str, value_text: str, scale: Scale, unit: Unit
+):
+    assert is_accepted(f"The company {text}", value_text, scale, unit)
+
+
+def test_rejects_a_plain_claim_when_any_currency_symbol_precedes_the_number():
+    symbols = {
+        symbol
+        for char in CHARS
+        if unicodedata.category(char) == "Sc"
+        for symbol in normalise(char)
+        if unicodedata.category(symbol) == "Sc"
+    }
+
+    accepted = [
+        ascii(symbol)
+        for symbol in symbols
+        if is_accepted(f"The number was {symbol}43.0 million", "43.0", "million")
+    ]
+
+    assert len(symbols) > 50
+    assert accepted == []
+
+
+def test_equals_plain_nfkc_when_a_letter_has_many_random_marks():
+    rng = random.Random(11)
+    marks = [char for char in CHARS if unicodedata.combining(char)]
+    for _ in range(1000):
+        text = "a" + "".join(rng.choices(marks, k=rng.randint(30, 60))) + "b"
+        assert normalise(text) == unicodedata.normalize("NFKC", text), ascii(text)
+
+
+@pytest.mark.parametrize("prefix", ["", "a", "ab"])
+def test_maps_the_span_when_a_long_word_has_decomposed_hangul_syllables(prefix: str):
+    filler, wanted = (unicodedata.normalize("NFD", char) for char in "\ud55c\uae00")
+    for before in range(300, 1200, 7):
+        start = len(prefix) + before * len(filler)
+        source = prefix + filler * before + wanted + filler * (1200 - before)
+        assert find_quote(wanted, source) == (start, start + len(wanted)), before
+
+
+def test_finds_no_quote_in_time_when_a_long_word_rejects_many_matches():
+    source = "\ufb01a" * 20_000
+
+    started = time.perf_counter()
+    span = find_quote("ia", source)
+    elapsed = time.perf_counter() - started
+
+    assert span is None
+    assert elapsed < 1
+
+
+def test_finds_no_quote_when_it_cuts_a_mark_that_has_no_composed_form():
+    source = "it was x\u0301 up"
+
+    assert find_quote("was x", source) is None
+    assert find_quote("was x\u0301", source) == (3, 9)
+
+
+@pytest.mark.parametrize(
+    ("quote", "value_text", "scale", "unit"),
+    [
+        ("Orders for the year were $5-7M", "5", "million", "USD"),
+        ("Orders for the year were $5-7M", "7", "million", "USD"),
+        ("It pays the greater of $250,000 or $1 million", "250,000", "one", "USD"),
+        ("The price fell from $45 to $43 billion", "45", "one", "USD"),
+        ("Backlog was, in 2026, $45 billion", "2026", "one", "none"),
+        ("Revenue was 43.0 million U.S. dollars", "43.0", "million", "USD"),
+        ("The mine sold 5 million pounds of copper", "5", "million", "none"),
+        ("It expects $72 to 73 billion of revenue", "72", "billion", "USD"),
+        ("It expects $72 to 73 billion of revenue", "73", "billion", "USD"),
+        ("The company has ALL 5 stores open", "5", "one", "none"),
+    ],
+)
+def test_known_gap_rejects_a_right_claim(quote: str, value_text: str, scale: Scale, unit: Unit):
+    assert not is_accepted(quote, value_text, scale, unit)
+
+
+@pytest.mark.parametrize(
+    ("quote", "value_text", "unit", "sentence"),
+    [
+        ("The company has 52 stores open", "52", "none", "It cost millions of dollars."),
+        ("It earned 1.25 per share in the year", "1.25", "none", "Table (in millions)."),
+    ],
+)
+def test_known_gap_rejects_a_right_bare_number_when_another_sentence_names_a_scale(
+    quote: str, value_text: str, unit: Unit, sentence: str
+):
+    assert not is_accepted(quote, value_text, unit=unit, source=f"{sentence} {quote}.")
+
+
+@pytest.mark.parametrize(
+    ("quote", "value_text", "scale", "unit"),
+    [
+        ("Orders were 43.0 as against 45.0 billion", "43.0", "one", "none"),
+        ("Orders rose on day 5 to 7 million", "5", "million", "none"),
+        ("The count was about 5 x 10 6 cells", "6", "one", "none"),
+        ("Orders were 43.0 million-plus dollars", "43.0", "million", "none"),
+        ("It paid CAD $5 million and $6 million", "6", "million", "USD"),
+        ("The gap was 5 thousandths of an inch", "5", "one", "none"),
+    ],
+)
+def test_known_gap_accepts_a_wrong_claim(quote: str, value_text: str, scale: Scale, unit: Unit):
+    assert is_accepted(quote, value_text, scale, unit)
+
+
+def test_known_gap_accepts_a_plain_claim_when_the_dollar_sign_is_far_before_the_quote():
+    quote = "7 billion in the year there"
+
+    assert not is_accepted(quote, "7", "billion", source=f"It paid $5{', 7' * 20}, {quote}")
+    assert is_accepted(quote, "7", "billion", source=f"It paid $5{', 7' * 200}, {quote}")
+
+
+def test_known_gap_accepts_a_bare_number_when_the_scale_note_is_in_another_passage():
+    passage = "Revenue for the quarter was 391 there."
+
+    assert not is_accepted(passage, "391", source=f"(in millions) {passage}")
+    assert is_accepted(passage, "391", source=passage)
