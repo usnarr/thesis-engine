@@ -133,3 +133,98 @@ class TestPassageWithoutDocument:
 
         assert [hit.passage.passage_id for hit in hits] == [expected]
         assert {hits[0].text_rank, hits[0].vector_rank} <= {1, None}
+
+
+class TestDocumentFlags:
+    @pytest.mark.parametrize("mode", ["text", "vector", "hybrid"])
+    @pytest.mark.parametrize(
+        ("filters", "document"),
+        [
+            pytest.param({}, {"private": True}, id="private-document"),
+            pytest.param(
+                {"as_of": DAY}, {"known_at": DAY + dt.timedelta(days=1)}, id="later-document"
+            ),
+        ],
+    )
+    def test_hides_a_passage_when_only_its_document_is_hidden(
+        self,
+        session,
+        con,
+        filing,
+        mode: Literal["text", "vector", "hybrid"],
+        filters: dict[str, Any],
+        document: dict[str, Any],
+    ):
+        hidden = filing.model_copy(update=document)
+        row = {**hidden.model_dump(), "fetched_at": store.naive_utc(hidden.fetched_at)}
+        store.insert_row(con, "documents", row)
+        add_passage(con, filing, 0, "chips", llm.fake_vector("chips"))
+
+        assert search.find(session, "chips", mode=mode, **filters) == []
+        shown = search.find(session, "chips", mode=mode, include_private=True)
+        assert len(shown) == 1
+
+    def test_index_sends_no_text_of_a_private_document_to_a_cloud_model(
+        self, session, con, filing, monkeypatch: pytest.MonkeyPatch
+    ):
+        sent: list[str] = []
+        complete = llm.complete_embedding
+
+        def record(model: str, texts: list[str], timeout_s: float):
+            sent.extend(texts)
+            return complete(model, texts, timeout_s)
+
+        monkeypatch.setattr(llm, "complete_embedding", record)
+        models = session.config.models.model_copy(update={"embed": "fake/cloud-embed"})
+        cloud = session.model_copy(
+            update={"config": session.config.model_copy(update={"models": models})}
+        )
+        hidden = filing.model_copy(update={"private": True})
+        row = {**hidden.model_dump(), "fetched_at": store.naive_utc(hidden.fetched_at)}
+        store.insert_row(con, "documents", row)
+        add_passage(con, filing, 0, "chips quokka")
+
+        assert search.index(cloud, filing.doc_id) == 0
+        assert sent == []
+
+    def test_index_marks_the_text_of_a_private_document_as_private(
+        self, session, con, filing, monkeypatch: pytest.MonkeyPatch
+    ):
+        flags: list[bool] = []
+        embed = llm.embed
+
+        def record(session: llm.Session, texts: list[str], *args: Any, private: bool = False):
+            flags.append(private)
+            return embed(session, texts, *args, private=private)
+
+        monkeypatch.setattr(llm, "embed", record)
+        hidden = filing.model_copy(update={"private": True})
+        row = {**hidden.model_dump(), "fetched_at": store.naive_utc(hidden.fetched_at)}
+        store.insert_row(con, "documents", row)
+        add_passage(con, filing, 0, "chips quokka")
+
+        assert search.index(session, filing.doc_id) == 1
+        assert flags == [True]
+
+
+class TestQueryWithoutWord:
+    @pytest.mark.parametrize("query", ["   ", "!!!", "-- % ;"])
+    def test_runs_no_ranking_when_the_query_has_no_word(
+        self, session, con, stored_filing, monkeypatch: pytest.MonkeyPatch, query: str
+    ):
+        add_passage(con, stored_filing, 0, "chips")
+        monkeypatch.setattr(search, "TEXT_SQL", "SELECT no_such_column")
+
+        assert search.find_text(con, query) == []
+        assert search.find(session, query, mode="text") == []
+
+
+class TestFilterValues:
+    @pytest.mark.parametrize("name", ["doc_types", "sections"])
+    def test_refuses_a_plain_string_as_a_list_filter(self, con, stored_filing, name: str):
+        add_passage(con, stored_filing, 0, "chips", section="i", doc_type="i")
+
+        filters: dict[str, Any] = {name: "item_7"}
+
+        with pytest.raises(TypeError, match=name):
+            search.find_text(con, "chips", **filters)
