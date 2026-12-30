@@ -372,6 +372,19 @@ class TestLoad:
 
         assert result.dropped["malformed"] == 1
 
+    @pytest.mark.parametrize("value", [10**400, float("inf"), float("nan")])
+    def test_counts_row_as_malformed_when_its_value_is_not_a_finite_float(
+        self, con, source, sec, value
+    ):
+        document = build_document()
+        units = document["facts"]["us-gaap"]["NetIncomeLoss"]["units"]["USD"]
+        units[0]["val"] = value
+        set_document(source, document)
+
+        [result] = facts.load(con, sec, ["TEST"])
+
+        assert result.dropped["malformed"] == 1
+
     def test_strips_and_upper_cases_ticker_at_every_entry_when_ticker_has_spaces(self, con, sec):
         [result] = facts.load(con, sec, [" test "])
 

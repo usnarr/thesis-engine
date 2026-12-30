@@ -65,6 +65,17 @@ class Refused(RuntimeError):
         self.reason = reason
 
 
+class Redirected(Refused):
+    """The client did not follow a redirect. The message holds no text that the server chose.
+
+    `target` was not requested. It is `None` if it is not a valid http or https URL.
+    """
+
+    def __init__(self, url: str, reason: str, target: httpx.URL | None) -> None:
+        super().__init__(url, reason)
+        self.target = target
+
+
 class TooLarge(RuntimeError):
     """The response body exceeds the size limit."""
 
@@ -98,11 +109,15 @@ class Response(BaseModel):
 
 
 class Hop(NamedTuple):
-    """The answer to one request of a redirect chain. `body` is empty unless the status is 2xx."""
+    """The answer to one request of a redirect chain. `body` is empty unless the status is 2xx.
+
+    `location` is the raw target of a redirect, or `None` if the answer is not a redirect.
+    """
 
     status: int
     headers: httpx.Headers
     body: bytes
+    location: str | None
 
 
 def resolve_host(host: str) -> list[str]:
@@ -162,14 +177,31 @@ def make_key(
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+def parse_json(body: bytes) -> Any:
+    """Return the JSON value in `body`. Raise `ValueError` if it is not JSON or is too deep."""
+    try:
+        return json.loads(body)
+    except RecursionError:
+        raise ValueError("the JSON is nested too deep") from None
+
+
+def read_number(text: str) -> float | None:
+    """Return the number in a header value, or `None` if it is not only ASCII digits.
+
+    It is a `float`, because `int` refuses more than 4300 digits and a `float` becomes infinite.
+    """
+    return float(text) if text.isascii() and text.isdigit() else None
+
+
 def get_delay(attempt: int, retry_after: str | None, now: datetime) -> float:
     """Return the wait before the next attempt: `Retry-After` when valid, else a backoff."""
     seconds = BACKOFF_S * 2**attempt
     value = (retry_after or "").strip()
-    if value.isdigit():
-        seconds = float(value)
+    number = read_number(value)
+    if number is not None:
+        seconds = number
     elif value:
-        with contextlib.suppress(TypeError, ValueError):
+        with contextlib.suppress(TypeError, ValueError, OverflowError):
             seconds = (parsedate_to_datetime(value) - now).total_seconds()
     return min(max(seconds, 0.0), MAX_WAIT_S)
 
@@ -191,20 +223,44 @@ def parse_url(url: str) -> httpx.URL:
 def check_scheme(url: httpx.URL, shown: str) -> None:
     if url.scheme not in SCHEMES:
         raise Refused(shown, f"scheme {url.scheme!r} is not allowed. Use http or https.")
-    if not url.host:
+    if not url.raw_host:
         raise Refused(shown, "the URL has no host")
     try:
         # The socket module encodes the host in this way, and httpx does not map its error.
         url.raw_host.decode("ascii").encode("idna")
+        # `host` decodes punycode on each read, and httpx does not map that error either.
+        _ = url.host
     except UnicodeError:
-        raise Refused(shown, "a label of the host name is empty or too long") from None
+        raise Refused(shown, "a label of the host name is empty, too long or not valid") from None
+
+
+def move_location(response: httpx.Response) -> None:
+    """Move the location header of a redirect to `response.extensions`.
+
+    `httpx.Client.send` parses the header even if it does not follow the redirect. For a target
+    that is not valid it raises errors of its own, some of them with header text.
+    """
+    if response.status_code in REDIRECTS:
+        response.extensions["location"] = response.headers.pop("location", None)
+
+
+def join_redirect(url: httpx.URL, location: str, shown: str) -> httpx.URL:
+    """Return the target of a redirect. Raise `Redirected` if it is not a valid http(s) URL."""
+    try:
+        target = url.join(location)
+        check_scheme(target, shown)
+    except (httpx.InvalidURL, ValueError, Refused):
+        # `httpx.URL.join` calls `urllib.parse.urljoin`, which raises a plain `ValueError`.
+        reason = "the redirect target is not a valid http or https URL"
+        raise Redirected(shown, reason, None) from None
+    return target
 
 
 def read_body(response: httpx.Response, shown: str, max_bytes: int | None) -> bytes:
     if max_bytes is None:
         return response.read()
-    length = response.headers.get("content-length", "")
-    if length.isdigit() and int(length) > max_bytes:
+    length = read_number(response.headers.get("content-length", ""))
+    if length is not None and length > max_bytes:
         raise TooLarge(shown, max_bytes)
     chunks: list[bytes] = []
     total = 0
@@ -249,6 +305,7 @@ class Client(httpx.Client):
             timeout=cfg.fetch.timeout_s,
             follow_redirects=False,
             cookies=cookies,
+            event_hooks={"response": [move_location]},
         )
         self.cfg = cfg
         self._con = con
@@ -472,21 +529,19 @@ class Client(httpx.Client):
                 public_only=public_only,
                 max_bytes=max_bytes,
             )
-            location = hop.headers.get("location")
-            if hop.status not in REDIRECTS or location is None:
+            if hop.location is None:
                 if hop.status == 404:
                     raise NotFound(shown)
                 if not 200 <= hop.status < 300:
                     raise Refused(shown, f"status {hop.status}")
                 return url, hop
-            next_url = url.join(location)
-            check_scheme(next_url, shown)
+            next_url = join_redirect(url, hop.location, shown)
             if hop.status == 303 or (hop.status in (301, 302) and method == "POST"):
                 method, content = "GET", None
             if (next_url.scheme, next_url.host, next_url.port) != (url.scheme, url.host, url.port):
                 headers = {k: v for k, v in headers.items() if k.lower() not in dropped}
             url = next_url
-        raise Refused(shown, f"more than {max_redirects} redirects")
+        raise Redirected(shown, f"more than {max_redirects} redirects", url)
 
     def _send(
         self,
@@ -531,7 +586,8 @@ class Client(httpx.Client):
                         if 200 <= status < 300:
                             body = read_body(response, shown, max_bytes)
                         size = len(body)
-                        return Hop(status, response.headers, body)
+                        location = response.extensions.get("location")
+                        return Hop(status, response.headers, body, location)
                     finally:
                         response.close()
                 except httpx.RequestError as error:

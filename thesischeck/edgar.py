@@ -1,4 +1,3 @@
-import json
 import zipfile
 from collections.abc import Iterator, Sequence
 from datetime import timedelta
@@ -8,7 +7,7 @@ from typing import Any
 import duckdb
 
 from thesischeck.companies import UnknownTicker, clean_ticker, load_companies
-from thesischeck.fetch import BadBody, Client
+from thesischeck.fetch import BadBody, Client, parse_json
 
 FACTS_URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json"
 SUBMISSIONS_URL = "https://data.sec.gov/submissions/CIK{cik}.json"
@@ -20,7 +19,7 @@ def pad_cik(cik: str | int) -> str:
 
 def read_json(body: bytes) -> dict[str, Any]:
     """Return the JSON object in `body`. Raise `ValueError` if it is not a JSON object."""
-    data = json.loads(body)
+    data = parse_json(body)
     if not isinstance(data, dict):
         raise ValueError("the body is not a JSON object")
     return data

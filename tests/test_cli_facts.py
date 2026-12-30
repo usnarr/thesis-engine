@@ -368,16 +368,17 @@ class TestLoadCommand:
         assert len(result.output.strip().splitlines()) == 1
         assert "warnings error:not_found" in result.output
 
-    def test_exits_1_naming_variable_when_fred_key_is_unset(
-        self, runner: CliRunner, config_file: Path, source: Web, monkeypatch: pytest.MonkeyPatch
+    def test_exits_1_naming_field_without_value_when_fred_key_is_unset(
+        self, runner: CliRunner, config_file: Path, source: Web
     ):
-        name = load_config(config_file).fred.api_key_env
-        monkeypatch.delenv(name)
+        with config_file.open("a", encoding="utf-8") as file:
+            file.write('\n[fred]\napi_key_env = "zq-made-up-key"\n')
 
         result = run(runner, config_file, "load", "--macro")
 
         assert result.exit_code == 1
-        assert name in result.output
+        assert "fred.api_key_env" in result.output
+        assert "zq-made-up-key" not in result.output
 
 
 class TestLoadThroughApi:

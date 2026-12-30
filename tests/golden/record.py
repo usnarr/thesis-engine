@@ -4,23 +4,31 @@
 
 No flag records all three sources. `--edgar` needs `edgar.user_agent` in the config.
 `--fred` needs the environment variable that `fred.api_key_env` names.
-Pytest does not collect this file. The tests only read what it writes.
+Pytest does not collect this file.
 """
+
+import os
+import sys
+
+if __name__ == "__main__":
+    # First, because an exception during the slow imports below must not print a path.
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    import tracebacks
+
+    tracebacks.hide()
 
 import argparse
 import datetime as dt
-import getpass
 import json
-import os
-import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
+from recording import Leak, check_private, dump_json, list_private, read_config
 
 from thesischeck import companies, edgar, facts, fetch, macro, prices, tagmap
-from thesischeck.config import Config, ConfigError, load_config
+from thesischeck.config import ConfigError
 
 GOLDEN_DIR = Path(__file__).resolve().parent
 TICKERS = ("NVDA", "MSFT", "INTC", "COST", "JPM")
@@ -31,34 +39,12 @@ SUBMISSION_KEYS = ("cik", "name", "sic", "sicDescription", "fiscalYearEnd", "for
 SOURCE_COLUMNS = [*prices.SOURCE_COLUMNS, "Dividends", "Stock Splits"]
 
 
-class Leak(RuntimeError):
-    """A recorded file holds a local or private string. The file is not written."""
-
-
-def list_private(cfg: Config, key: str | None) -> list[str]:
-    """Return the strings that no golden file may hold. The caller never prints them."""
-    home = str(Path.home())
-    found = [home, home.replace("\\", "/"), getpass.getuser(), str(GOLDEN_DIR.parents[1])]
-    agent = (cfg.edgar.user_agent or "").strip()
-    if agent:
-        found += [agent, *(word for word in agent.split() if "@" in word)]
-    if key:
-        found.append(key)
-    return [text for text in found if len(text) >= 3]
-
-
-def write_file(path: Path, data: bytes, private: Sequence[str]) -> None:
+def write_file(path: Path, data: bytes, private: Mapping[str, str]) -> None:
     """Write `data` to `path`. Raise `Leak` without a write if it holds a private string."""
-    text = data.decode("utf-8", errors="replace").lower()
-    if any(item.lower() in text for item in private):
-        raise Leak(f"{path.name} would hold a local or private string. Nothing was written.")
+    check_private(path.name, data, private)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(data)
     print(f"wrote {path.relative_to(GOLDEN_DIR).as_posix()}  {len(data)} bytes")
-
-
-def dump_json(data: Any) -> bytes:
-    return (json.dumps(data, indent=1, ensure_ascii=False) + "\n").encode()
 
 
 def cut_facts(document: dict[str, Any], tags: set[str]) -> dict[str, Any]:
@@ -77,7 +63,7 @@ def cut_submissions(document: dict[str, Any]) -> dict[str, Any]:
     return {key: document[key] for key in SUBMISSION_KEYS if key in document}
 
 
-def record_edgar(client: fetch.Client, tickers: Sequence[str], private: Sequence[str]) -> None:
+def record_edgar(client: fetch.Client, tickers: Sequence[str], private: Mapping[str, str]) -> None:
     listing = client.get(companies.SEC_TICKERS_URL, source="edgar").content
     found = companies.parse_sec_rows(listing, {})
     missing = [ticker for ticker in tickers if ticker not in found]
@@ -120,7 +106,7 @@ def pick_window(frame: pd.DataFrame, ticker: str, today: dt.date) -> pd.DataFram
     return closed.iloc[first : first + PRICE_DAYS]
 
 
-def record_prices(tickers: Sequence[str], private: Sequence[str]) -> None:
+def record_prices(tickers: Sequence[str], private: Mapping[str, str]) -> None:
     today = dt.date.today()
     for ticker in tickers:
         start = dt.date(2010, 1, 1) if ticker == SPLIT_TICKER else today - dt.timedelta(days=90)
@@ -132,7 +118,7 @@ def record_prices(tickers: Sequence[str], private: Sequence[str]) -> None:
         write_file(GOLDEN_DIR / "prices" / f"{ticker}.csv", out.to_csv().encode(), private)
 
 
-def record_fred(client: fetch.Client, key: str, private: Sequence[str]) -> None:
+def record_fred(client: fetch.Client, key: str, private: Mapping[str, str]) -> None:
     response = client.get(
         macro.FRED_URL,
         source="fred",
@@ -159,15 +145,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     every = not (args.edgar or args.prices or args.fred)
     tickers = [companies.clean_ticker(t) for t in args.tickers]
-    cfg = load_config()
-    key = None
-    if every or args.fred:
-        key = os.environ.get(cfg.fred.api_key_env)
-        if not key:
-            print(f"The environment variable {cfg.fred.api_key_env} is not set.", file=sys.stderr)
-            return 1
-    private = list_private(cfg, key)
     try:
+        cfg = read_config()
+        key = macro.get_api_key(cfg.fred) if every or args.fred else None
+        private = list_private(cfg, key)
         with fetch.connect(cfg) as client:
             if every or args.edgar:
                 record_edgar(client, tickers, private)

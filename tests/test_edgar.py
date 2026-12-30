@@ -143,7 +143,11 @@ def test_get_company_facts_raises_not_found_when_server_answers_404(sec: Client)
         edgar.get_company_facts(sec, "0000000001")
 
 
-@pytest.mark.parametrize("body", [b"<html>busy</html>", b"[1, 2]"])
+@pytest.mark.parametrize(
+    "body",
+    [b"<html>busy</html>", b"[1, 2]", b'{"a":' * 200_000 + b"1" + b"}" * 200_000],
+    ids=["HTML", "list", "deep object"],
+)
 def test_get_company_facts_raises_bad_body_and_fetches_again_when_body_is_not_an_object(
     sec: Client, web: Web, body: bytes
 ) -> None:
