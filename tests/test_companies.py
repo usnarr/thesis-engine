@@ -21,7 +21,10 @@ SEC_ROWS = [
     {"cik_str": 222, "ticker": "ACMB", "title": "ACME Holdings Inc"},
     {"cik_str": 70858, "ticker": "BAC", "title": "BANK OF AMERICA CORP /DE/"},
 ]
-BAD_BODIES = [b'{"message": "Rate limited"}', b"{}", b"[]", b'"busy"', b"null", b"5", b"<html>"]
+BAD_BODIES = [
+    *(b'{"message": "Rate limited"}', b"{}", b"[]", b'"busy"', b"null", b"5", b"<html>"),
+    b"[" * 200_000 + b"]" * 200_000,
+]
 
 
 def connect(web: Web, cfg: Config, rows: list[dict[str, Any]], etf: str = "XLK") -> Client:
@@ -319,6 +322,47 @@ class TestLoad:
 def test_parse_raises_value_error_when_body_has_no_company(body: bytes):
     with pytest.raises(ValueError):
         companies.parse_sec_rows(body, {})
+
+
+@pytest.mark.parametrize(
+    "cik",
+    [
+        "Infinity",
+        "-Infinity",
+        "NaN",
+        "1e999",
+        "-5",
+        "0",
+        "9" * 11,
+        "1" + "0" * 10,
+        "true",
+        "1.9",
+        '"1_0"',
+        '" 12"',
+        '"\u0663\u0662"',
+        "null",
+    ],
+)
+def test_parse_drops_row_when_cik_is_not_a_number_of_up_to_ten_digits(cik: str):
+    body = f"""[
+        {{"cik_str": {cik}, "ticker": "BAD", "title": "Bad Corp"}},
+        {{"cik_str": 789019, "ticker": "MSFT", "title": "MICROSOFT CORP"}}
+    ]"""
+    dropped: dict[str, int] = {}
+
+    found = companies.parse_sec_rows(body.encode(), dropped)
+
+    assert found == {"MSFT": ("0000789019", "MICROSOFT CORP")}
+    assert dropped == {"bad_row": 1}
+
+
+@pytest.mark.parametrize("cik", ["789019", '"789019"', '"0000789019"'])
+def test_parse_pads_cik_to_ten_digits_when_cik_is_a_number_or_a_digit_string(cik: str):
+    body = f'[{{"cik_str": {cik}, "ticker": "MSFT", "title": "MICROSOFT CORP"}}]'
+
+    found = companies.parse_sec_rows(body.encode(), {})
+
+    assert found == {"MSFT": ("0000789019", "MICROSOFT CORP")}
 
 
 def test_takes_etf_from_latest_load_when_config_of_the_loads_differs(

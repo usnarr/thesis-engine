@@ -117,12 +117,13 @@ def test_index_level_is_unscaled_when_scale_is_one(con: duckdb.DuckDBPyConnectio
     assert macro.get_value(con, "vix").value == 13.11
 
 
-def test_load_raises_config_error_naming_variable_when_variable_is_unset(
+def test_load_raises_config_error_naming_field_without_value_when_variable_is_unset(
     con: duckdb.DuckDBPyConnection, fake: Client, web: Web, monkeypatch: pytest.MonkeyPatch
 ):
     monkeypatch.delenv(SECRET_ENV)
-    with pytest.raises(ConfigError, match=SECRET_ENV):
+    with pytest.raises(ConfigError, match=r"fred\.api_key_env") as caught:
         run_load(con, fake, ["us10y"])
+    assert SECRET_ENV not in str(caught.value)
     assert web.requests == []
 
 
@@ -312,10 +313,15 @@ def test_load_returns_error_and_loads_next_series_when_first_series_is_not_found
     assert loaded.warnings == []
 
 
+@pytest.mark.parametrize(
+    "body",
+    [b'{"error_message": "Bad Request"}', b"[" * 200_000 + b"]" * 200_000],
+    ids=["no list", "deep JSON"],
+)
 def test_load_returns_bad_body_and_caches_nothing_when_body_has_no_observations(
-    con: duckdb.DuckDBPyConnection, fake: Client, web: Web
+    con: duckdb.DuckDBPyConnection, fake: Client, web: Web, body: bytes
 ):
-    web.pages[macro.FRED_URL] = b'{"error_message": "Bad Request"}'
+    web.pages[macro.FRED_URL] = body
 
     [result] = run_load(con, fake, ["us10y"])
     run_load(con, fake, ["us10y"])
@@ -332,6 +338,7 @@ def test_load_returns_bad_body_and_caches_nothing_when_body_has_no_observations(
         {"date": None, "value": "4.41"},
         {"date": "2024-06-03", "value": "NaN"},
         {"date": "2024-06-03", "value": "inf"},
+        {"date": "2024-06-03", "value": 10**400},
         "not an object",
     ],
 )
@@ -342,6 +349,16 @@ def test_parse_counts_item_as_missing_when_item_is_unusable(item: object):
 
     assert missing == 1
     assert [row[0] for row in rows] == [dt.date(2024, 6, 4)]
+
+
+def test_parse_counts_item_as_missing_when_its_known_date_is_after_the_last_date():
+    items = [{"date": "9999-12-31", "value": "1"}, {"date": "2024-06-04", "value": "4.0"}]
+    body = json.dumps({"observations": items})
+
+    rows, missing = macro.parse_observations(body.encode(), 1, dt.timedelta(days=1))
+
+    assert missing == 1
+    assert [row[2] for row in rows] == [dt.date(2024, 6, 5)]
 
 
 @pytest.mark.parametrize("body", [b"{}", b'{"observations": null}', b"[]", b"not json"])

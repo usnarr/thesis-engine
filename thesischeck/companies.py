@@ -11,7 +11,15 @@ import pandas as pd
 from pydantic import BaseModel
 
 from thesischeck import store
-from thesischeck.fetch import BadBody, Client, NotFound, OfflineMiss, Refused, TooLarge
+from thesischeck.fetch import (
+    BadBody,
+    Client,
+    NotFound,
+    OfflineMiss,
+    Refused,
+    TooLarge,
+    parse_json,
+)
 
 DDL = """
 CREATE TABLE IF NOT EXISTS companies (
@@ -202,12 +210,24 @@ def write_load(
     )
 
 
+def parse_cik(value: Any) -> str:
+    """Return the 10-digit CIK.
+
+    Raise `ValueError` if `value` is not a whole number above 0, as an `int` or as 1 to 10 ASCII
+    digits.
+    """
+    digits = str(value)
+    if not (digits.isascii() and digits.isdigit() and len(digits) <= 10 and int(digits) > 0):
+        raise ValueError("the CIK is not a positive number of up to 10 digits")
+    return digits.zfill(10)
+
+
 def parse_sec_rows(content: bytes, dropped: dict[str, int]) -> dict[str, tuple[str, str]]:
     """Return ticker -> (cik, name). Count unusable rows in `dropped`.
 
     Raise `ValueError` if the body is not a JSON object or list, or has no usable row.
     """
-    data = json.loads(content)
+    data = parse_json(content)
     if not isinstance(data, dict | list):
         raise ValueError("the body is not a JSON object or list")
     entries = data.values() if isinstance(data, dict) else data
@@ -215,7 +235,7 @@ def parse_sec_rows(content: bytes, dropped: dict[str, int]) -> dict[str, tuple[s
     for entry in entries:
         try:
             ticker = str(entry["ticker"]).strip().upper()
-            cik = f"{int(entry['cik_str']):010d}"
+            cik = parse_cik(entry["cik_str"])
             name = str(entry["title"]).strip()
         except (KeyError, TypeError, ValueError):
             dropped["bad_row"] = dropped.get("bad_row", 0) + 1

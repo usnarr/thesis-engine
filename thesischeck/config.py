@@ -2,10 +2,19 @@ import datetime as dt
 import os
 import re
 import tomllib
+from inspect import isclass
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal, get_args
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    model_validator,
+)
+from pydantic_core import PydanticCustomError
 
 CONFIG_ENV = "THESISCHECK_CONFIG"
 DEFAULT_CONFIG_PATH = Path("thesischeck.toml")
@@ -18,10 +27,31 @@ class ConfigError(ValueError):
     pass
 
 
+class ConfigFileError(ConfigError):
+    """The config file is missing or wrong.
+
+    `reason` holds no path and no text of the file, so a public log may show it. The message
+    holds the path and can hold keys of the file.
+    """
+
+    def __init__(self, path: Path, detail: str, reason: str) -> None:
+        super().__init__(f"Invalid config {path}: {detail}")
+        self.reason = reason
+
+
+def check_path(path: Path) -> Path:
+    if "\0" in str(path):
+        raise ValueError("the path holds a NUL character")
+    return path
+
+
+FilePath = Annotated[Path, AfterValidator(check_path)]
+
+
 class Section(BaseModel):
     """Base for a config table. A slice adds its table as a `Config` field with a default."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 
 
 class Models(Section):
@@ -129,10 +159,10 @@ class CardConfig(Section):
 
 
 class Config(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 
-    store_path: Path
-    cache_path: Path
+    store_path: FilePath
+    cache_path: FilePath
     privacy_mode: Literal["cloud", "local"] = "cloud"
     models: Models
     limits: Limits = Limits()
@@ -144,7 +174,7 @@ class Config(BaseModel):
     sectors: Sectors = Sectors()
     card: CardConfig = CardConfig()
     phoenix_base_url: str = "http://127.0.0.1:6006"
-    phoenix_dir: Path = Path(".phoenix")
+    phoenix_dir: FilePath = Path(".phoenix")
     otlp_endpoint: str = "http://127.0.0.1:6006/v1/traces"
     project_name: str = "thesischeck"
     api_host: str = "127.0.0.1"
@@ -154,9 +184,11 @@ class Config(BaseModel):
     @model_validator(mode="after")
     def check_judge_differs_from_write(self) -> "Config":
         if normalise_model(self.models.judge) == normalise_model(self.models.write):
-            raise ValueError(
-                f"judge and write use the same model ({self.models.judge}, {self.models.write}). "
-                "Set a different model for judge."
+            raise PydanticCustomError(
+                "judge_and_write_use_the_same_model",
+                "judge and write use the same model ({judge}, {write}). "
+                "Set a different model for judge.",
+                {"judge": self.models.judge, "write": self.models.write},
             )
         return self
 
@@ -179,17 +211,54 @@ def find_config_path(path: Path | None = None) -> Path:
     return DEFAULT_CONFIG_PATH
 
 
+def find_field(loc: tuple[int | str, ...]) -> tuple[str, type[BaseModel] | None]:
+    """Return the names in `loc` that our models define, and the model of the last one.
+
+    A part that no model defines is a key of the file, so it is left out.
+    """
+    names: list[str] = []
+    model: type[BaseModel] | None = Config
+    for part in loc:
+        field = model.model_fields.get(str(part)) if model else None
+        if field is None:
+            continue
+        names.append(str(part))
+        kinds = (field.annotation, *get_args(field.annotation))
+        model = next((k for k in kinds if isclass(k) and issubclass(k, BaseModel)), None)
+    return ".".join(names), model
+
+
+def describe_error(error: ValueError) -> str:
+    """Return what is wrong with the config file, without any text of the file."""
+    if isinstance(error, ValidationError):
+        reasons: list[str] = []
+        for item in error.errors():
+            place, model = find_field(item["loc"])
+            if item["type"] == "extra_forbidden" and model is not None:
+                section = f"in {place}" if place else "at the top level"
+                allowed = ", ".join(model.model_fields)
+                reasons.append(f"unknown key {section}. Allowed: {allowed}")
+            else:
+                reasons.append(f"{place or 'the config'}: {item['type']}")
+        return "; ".join(dict.fromkeys(reasons))
+    if isinstance(error, UnicodeDecodeError):
+        return "not UTF-8 text"
+    # The text before the place can quote a key.
+    place = re.search(r" \(at (?:line \d+, column \d+|end of document)\)\Z", str(error))
+    return f"not valid TOML{place[0] if place else ''}"
+
+
 def load_config(path: Path | None = None) -> Config:
     """Read the TOML config. Relative paths in it resolve against the config file's directory."""
     config_path = find_config_path(path)
     if not config_path.is_file():
-        raise ConfigError(f"Config file not found: {config_path}")
+        raise ConfigFileError(config_path, "file not found", "file not found")
     base = config_path.parent
     try:
         raw = tomllib.loads(config_path.read_text(encoding="utf-8"))
         for key in ("store_path", "cache_path", "phoenix_dir"):
-            if key in raw and not Path(raw[key]).is_absolute():
+            if isinstance(raw.get(key), str) and not Path(raw[key]).is_absolute():
                 raw[key] = base / raw[key]
         return Config.model_validate(raw)
     except ValueError as error:
-        raise ConfigError(f"Invalid config {config_path}: {error}") from error
+        raise ConfigFileError(config_path, str(error), describe_error(error)) from error

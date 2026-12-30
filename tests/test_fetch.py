@@ -405,6 +405,22 @@ class TestRetry:
 
         assert delay == 5.0
 
+    @pytest.mark.parametrize(
+        ("value", "delay"),
+        [
+            ("\u00b2", fetch.BACKOFF_S),
+            ("\u0665", fetch.BACKOFF_S),
+            (f"Mon, 05 Jan {'9' * 20} 12:00:05 GMT", fetch.BACKOFF_S),
+            (f"Mon, 05 Jan {'9' * 5000} 12:00:05 GMT", fetch.BACKOFF_S),
+            ("9" * 5000, fetch.MAX_WAIT_S),
+        ],
+        ids=["superscript digit", "Arabic digit", "long year", "longer year", "long number"],
+    )
+    def test_gives_backoff_or_limit_when_retry_after_is_not_a_usable_number(
+        self, value: str, delay: float
+    ):
+        assert fetch.get_delay(0, value, START) == delay
+
 
 class TestRateLimit:
     def test_spaces_request_starts_when_rate_is_ten_per_second(self, config: Config):
@@ -473,6 +489,62 @@ class TestRedirects:
             client.get("https://example.com/0", source="test", public_only=True, max_redirects=5)
 
         assert len(fakes.requests) == 6
+
+    @pytest.mark.parametrize("max_redirects", [0, 5])
+    @pytest.mark.parametrize(
+        "location",
+        [
+            "zqscheme://zqhost/zq",
+            "zq" * 4000 + "://zqhost/",
+            "javascript:zq(1)",
+            "http://[::zq",
+            "https://zqhost:zq/",
+            "/zq\x01",
+            "https://" + "zq" * 32 + ".com/",
+            "https://xn--a.com/zq",
+            "https:////[zq]",
+            "https:////zq]",
+        ],
+        ids=[
+            "scheme",
+            "long scheme",
+            "javascript",
+            "bracket",
+            "port",
+            "control character",
+            "long label",
+            "punycode",
+            "brackets after four slashes",
+            "closing bracket after four slashes",
+        ],
+    )
+    def test_refusal_holds_no_header_text_when_redirect_target_is_invalid(
+        self, config: Config, location: str, max_redirects: int
+    ):
+        client, fakes = setup(config, redirects({"/a": location}))
+
+        with pytest.raises(fetch.Redirected) as caught:
+            client.get("https://example.com/a", source="test", max_redirects=max_redirects)
+
+        assert str(caught.value) == (
+            "refused https://example.com/a: the redirect target is not a valid http or https URL"
+        )
+        assert caught.value.target is None
+        assert len(fakes.requests) == 1
+
+    def test_returns_first_body_when_a_200_answer_has_a_location(self, config: Config):
+        client, fakes = setup(
+            config,
+            lambda request: httpx.Response(
+                200, content=request.url.path.encode(), headers={"Location": "/b"}
+            ),
+        )
+
+        response = client.get("https://example.com/a", source="test")
+
+        assert response.content == b"/a"
+        assert response.headers["location"] == "/b"
+        assert len(fakes.requests) == 1
 
     def test_follows_redirects_up_to_max_redirects(self, config: Config):
         chain = {f"/{k}": f"/{k + 1}" for k in range(5)}
@@ -680,6 +752,21 @@ class TestPublicOnly:
 
 
 class TestMaxBytes:
+    def test_counts_the_bytes_when_content_length_is_not_an_ascii_number(self, config: Config):
+        headers = {b"Content-Length": b"\xb2"}
+        client, _ = setup(config, lambda _: httpx.Response(200, headers=headers, content=b"body"))
+
+        response = client.get("https://example.com/a", source="test", max_bytes=100)
+
+        assert response.content == b"body"
+
+    def test_raises_too_large_when_content_length_has_thousands_of_digits(self, config: Config):
+        headers = {"Content-Length": "9" * 5000}
+        client, _ = setup(config, lambda _: httpx.Response(200, headers=headers, content=b"body"))
+
+        with pytest.raises(fetch.TooLarge):
+            client.get("https://example.com/a", source="test", max_bytes=100)
+
     @pytest.mark.parametrize("chunked", [False, True])
     def test_raises_too_large_when_body_exceeds_max_bytes(self, config: Config, chunked: bool):
         def handler(request: httpx.Request) -> httpx.Response:

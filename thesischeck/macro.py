@@ -9,8 +9,8 @@ from pydantic import BaseModel, computed_field
 
 from thesischeck import store
 from thesischeck.companies import ITEM_ERRORS, LoadResult, NotLoaded, name_error
-from thesischeck.config import ConfigError
-from thesischeck.fetch import Client
+from thesischeck.config import ConfigError, Fred
+from thesischeck.fetch import Client, parse_json
 
 DDL = """
 CREATE TABLE IF NOT EXISTS macro (
@@ -46,7 +46,7 @@ def parse_observations(body: bytes, scale: float, lag: dt.timedelta) -> tuple[li
     Raise `ValueError` if the body is not a JSON object with an `observations` list.
     """
     try:
-        data = json.loads(body)
+        data = parse_json(body)
     except ValueError:
         raise ValueError("the body is not JSON, so it has no observations") from None
     items = data.get("observations") if isinstance(data, dict) else None
@@ -58,13 +58,14 @@ def parse_observations(body: bytes, scale: float, lag: dt.timedelta) -> tuple[li
         try:
             value = float(item["value"]) * scale
             day = dt.date.fromisoformat(item["date"])
-        except (KeyError, TypeError, ValueError):
+            known_at = day + lag
+        except (KeyError, TypeError, ValueError, OverflowError):
             dropped += 1
             continue
         if not math.isfinite(value):
             dropped += 1
             continue
-        rows.append((day, value, day + lag))
+        rows.append((day, value, known_at))
     return rows, dropped
 
 
@@ -92,6 +93,15 @@ def is_fresh(
     if row is None:
         return False
     return client.now() - row[0] < max_age
+
+
+def get_api_key(fred: Fred) -> str:
+    """Return the FRED API key. Raise `ConfigError` if its environment variable is unset."""
+    key = os.environ.get(fred.api_key_env)
+    if not key:
+        # An owner can type the key itself in the field, so the message must not show its value.
+        raise ConfigError("The environment variable that `fred.api_key_env` names is not set.")
+    return key
 
 
 def load(
@@ -122,9 +132,7 @@ def load(
         if is_fresh(con, client, name, series.id, max_age):
             results.append(read_load_result(con, name))
             continue
-        api_key = os.environ.get(fred.api_key_env)
-        if not api_key:
-            raise ConfigError(f"The environment variable {fred.api_key_env} is not set.")
+        api_key = get_api_key(fred)
         try:
             response = client.get(
                 FRED_URL,

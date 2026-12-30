@@ -2,6 +2,7 @@ import contextlib
 import datetime as dt
 import hashlib
 import json
+import math
 import zipfile
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Sequence
@@ -553,19 +554,22 @@ def read_rows(document: dict[str, Any]) -> "tuple[list[periods.Row], int]":
 
 def parse_row(tag: str, unit: str, item: dict[str, Any]) -> "periods.Row | None":
     try:
+        value = float(item["val"])
+        if not math.isfinite(value):
+            return None
         return periods.Row(
             tag=tag,
             unit=unit,
             start=dt.date.fromisoformat(item["start"]) if item.get("start") else None,
             end=dt.date.fromisoformat(item["end"]),
-            value=float(item["val"]),
+            value=value,
             accession=str(item["accn"]),
             fy=int(item["fy"]) if item.get("fy") is not None else None,
             fp=item.get("fp"),
             form=str(item["form"]),
             filed=dt.date.fromisoformat(item["filed"]),
         )
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, OverflowError):
         return None
 
 

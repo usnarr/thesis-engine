@@ -24,6 +24,9 @@ private/
 *.pem
 *.key
 
+# Recorded SEC pages stay on the machine that recorded them.
+tests/fixtures/filings/
+
 # Agent rules stay local. The private specs repo holds the copy.
 AGENTS.md
 CLAUDE.md

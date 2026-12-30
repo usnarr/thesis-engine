@@ -337,17 +337,20 @@ class TestLoadRoute:
         assert response.status_code == 200
         assert response.json()["items"][0]["warnings"] == ["error:unknown_ticker"]
 
-    def test_returns_500_with_variable_name_when_fred_key_is_unset(
-        self, loader: TestClient, config: Config, monkeypatch: pytest.MonkeyPatch
+    def test_returns_500_naming_field_without_value_when_fred_key_is_unset(
+        self, config: Config, source: Web, monkeypatch: pytest.MonkeyPatch
     ):
-        monkeypatch.delenv(config.fred.api_key_env)
+        monkeypatch.setattr(fetch, "connect", source.connect)
+        fred = config.fred.model_copy(update={"api_key_env": "zq-made-up-key"})
+        api = TestClient(create_app(config.model_copy(update={"fred": fred})))
 
-        response = loader.post("/load", json={"tickers": [], "sources": ["macro"]})
+        response = api.post("/load", json={"tickers": [], "sources": ["macro"]})
 
         detail = response.json()["detail"]
         assert response.status_code == 500
         assert detail.startswith("The server configuration is wrong.")
-        assert config.fred.api_key_env in detail
+        assert "fred.api_key_env" in detail
+        assert "zq-made-up-key" not in response.text
 
     def test_returns_422_when_source_is_unknown(self, api: TestClient):
         assert api.post("/load", json={"tickers": [], "sources": ["news"]}).status_code == 422
