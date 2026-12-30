@@ -97,9 +97,9 @@ def get_client(config: Config) -> httpx.Client | None:
 def list_app_modules() -> tuple[ModuleType, ...]:
     """Return the modules whose typer `app` joins `tc`. A slice adds one line here."""
     # Slice modules may import cli, so they load inside this function.
-    from thesischeck import cli_facts
+    from thesischeck import cli_documents, cli_facts
 
-    return (cli_facts,)
+    return (cli_facts, cli_documents)
 
 
 def build_cli() -> typer.Typer:

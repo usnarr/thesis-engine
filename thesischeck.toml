@@ -38,6 +38,13 @@ retries = 3
 timeout_s = 30
 rate_per_s = 5
 
+[documents]
+max_chars = 1500
+max_upload_mb = 20
+risk_threshold = 0.8
+min_quote_chars = 20
+fetch_limit = 2
+
 [prices]
 start = 2010-01-01
 

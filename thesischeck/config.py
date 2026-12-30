@@ -57,6 +57,14 @@ class Fetch(Section):
     rate_per_s: float = 5
 
 
+class Documents(Section):
+    max_chars: int = 1500
+    max_upload_mb: int = 20
+    risk_threshold: float = 0.8
+    min_quote_chars: int = 20
+    fetch_limit: int = 2
+
+
 class FredSeries(Section):
     id: str
     scale: float
@@ -130,6 +138,7 @@ class Config(BaseModel):
     limits: Limits = Limits()
     edgar: Edgar = Edgar()
     fetch: Fetch = Fetch()
+    documents: Documents = Documents()
     fred: Fred = Fred()
     prices: Prices = Prices()
     sectors: Sectors = Sectors()

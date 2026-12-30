@@ -47,6 +47,7 @@ FAKE_CLOUD_PREFIX = "fake/cloud-"
 LOCAL_PROVIDERS = frozenset({"ollama", "ollama_chat", "lm_studio", "llamafile"})
 # Ollama runs a model with one of these tag endings on its own servers.
 OLLAMA_CLOUD_TAGS = ("-cloud", ":cloud")
+CACHE_FOLDER = "llm"
 FAKE_PRICE_IN = 1e-6
 FAKE_PRICE_OUT = 2e-6
 FAKE_EMBED_DIM = 8
@@ -189,9 +190,11 @@ def get_model(config: Config, role: Role | Literal["embed"]) -> str:
 
 
 def is_local_model(model: str) -> bool:
+    # Only the cloud checks read the loose name. A loose provider match would make more names local.
+    name = model.strip().lower()
     if model.startswith(FAKE_PREFIX):
-        return not model.startswith(FAKE_CLOUD_PREFIX)
-    return model.split("/", 1)[0] in LOCAL_PROVIDERS and not model.endswith(OLLAMA_CLOUD_TAGS)
+        return not name.startswith(FAKE_CLOUD_PREFIX)
+    return model.split("/", 1)[0] in LOCAL_PROVIDERS and not name.endswith(OLLAMA_CLOUD_TAGS)
 
 
 def is_local(config: Config, role: Role | Literal["embed"]) -> bool:
@@ -262,7 +265,7 @@ def cache_key(role: str, model: str, prompt_hash: str, schema_ver: str) -> str:
 
 
 def cache_file(cache_path: Path, key: str) -> Path:
-    return cache_path / "llm" / key[:2] / f"{key}.json"
+    return cache_path / CACHE_FOLDER / key[:2] / f"{key}.json"
 
 
 def read_cache(cache_path: Path, key: str) -> dict[str, Any] | None:

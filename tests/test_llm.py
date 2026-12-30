@@ -501,6 +501,11 @@ class TestIsLocal:
             ("lm_studio/any", True),
             ("ollama/gpt-oss:120b-cloud", False),
             ("ollama_chat/glm-4.6:cloud", False),
+            ("ollama/x:120b-CLOUD", False),
+            ("ollama/x:Cloud", False),
+            ("ollama/x:120b-cloud ", False),
+            ("ollama_chat/x:cloud\n", False),
+            ("fake/CLOUD-embed", False),
         ],
     )
     def test_reports_whether_model_runs_here_when_role_is_given(
