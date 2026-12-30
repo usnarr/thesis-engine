@@ -95,6 +95,29 @@ def test_get_cik_skips_second_list_download_when_list_loaded_today(
     assert web.list_urls() == [SEC_TICKERS_URL]
 
 
+def test_get_returns_body_when_page_is_a_filing_and_not_json(sec: Client, web: Web) -> None:
+    url = "https://www.sec.gov/Archives/edgar/data/1045810/000104581026000001/filing.htm"
+    web.pages[url] = b"<html><body>Annual report</body></html>"
+
+    body = edgar.get(sec, url)
+
+    assert body == b"<html><body>Annual report</body></html>"
+    assert web.requests[0].headers["User-Agent"] == sec.cfg.edgar.user_agent
+
+
+def test_get_submissions_raises_bad_body_and_fetches_again_when_body_is_not_an_object(
+    sec: Client, web: Web
+) -> None:
+    url = get_submissions_url("0001045810")
+    web.pages[url] = b"<html>busy</html>"
+
+    for _ in range(2):
+        with pytest.raises(BadBody, match="does not parse"):
+            edgar.get_submissions(sec, "0001045810")
+
+    assert web.list_urls() == [url, url]
+
+
 def test_get_company_facts_returns_document_when_cik_found(sec: Client, web: Web) -> None:
     doc = edgar.get_company_facts(sec, "0001045810")
 
