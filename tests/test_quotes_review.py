@@ -93,10 +93,14 @@ def test_rejects_the_number_when_the_quote_ends_before_a_word_that_is_not_read()
 
 @pytest.mark.parametrize(
     "rest",
-    ["millionaires", "M&A deals", "new stores", "(in millions)", "[1]", "; Percent of sales"],
+    ["millionaires", "M&A deals", "new stores", "[1]", "; Percent of sales"],
 )
 def test_accepts_a_plain_claim_when_no_scale_or_percent_word_follows(rest: str):
     assert is_accepted(f"The number for the quarter was 43 {rest}", "43")
+
+
+def test_rejects_a_plain_claim_when_a_scale_note_follows():
+    assert not is_accepted("The number for the quarter was 43 (in millions)", "43")
 
 
 @pytest.mark.parametrize(
