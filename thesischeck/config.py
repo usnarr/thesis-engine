@@ -5,7 +5,7 @@ import tomllib
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 CONFIG_ENV = "THESISCHECK_CONFIG"
 DEFAULT_CONFIG_PATH = Path("thesischeck.toml")
@@ -93,6 +93,33 @@ class Sectors(Section):
     }
 
 
+class CardConfig(Section):
+    tax_min: float = 0.0
+    tax_max: float = 0.35
+    tax_statutory: float = 0.21
+    tiny_base: float = 0.01
+    forecast_years: int = Field(default=10, ge=5, le=10)
+    growth_min: float = -0.10
+    growth_max: float = 0.40
+    terminal_growth: float = 0.025
+    erp: float | None = None
+    erp_source: str | None = None
+    beta_months: int = 60
+    beta_min: float = 0.4
+    beta_max: float = 3.0
+    kd_spread_max: float = 0.10
+    implied_hold_years: int = 5
+    residual_years: int = 5
+    sample_n: int = 2000
+    sample_seed: int = 7
+    sd_growth: float = 0.05
+    sd_margin: float = 0.03
+    sd_capex: float = 0.02
+    sd_wacc: float = 0.01
+    peers_min: int = 5
+    max_age_days: int = 1
+
+
 class Config(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -106,6 +133,7 @@ class Config(BaseModel):
     fred: Fred = Fred()
     prices: Prices = Prices()
     sectors: Sectors = Sectors()
+    card: CardConfig = CardConfig()
     phoenix_base_url: str = "http://127.0.0.1:6006"
     phoenix_dir: Path = Path(".phoenix")
     otlp_endpoint: str = "http://127.0.0.1:6006/v1/traces"
