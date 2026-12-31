@@ -6,12 +6,13 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from types import ModuleType
-from typing import Annotated
+from typing import Annotated, Any
 from urllib.parse import urlparse
 
 import duckdb
 import httpx
 import typer
+from pydantic import BaseModel, ValidationError
 from rich.console import Console
 
 from thesischeck import demo, evals, llm, serve, store
@@ -25,6 +26,14 @@ ConfigOption = Annotated[
     Path | None,
     typer.Option("--config", help="Config file. Default: $THESISCHECK_CONFIG or thesischeck.toml."),
 ]
+
+
+class ApiError(Exception):
+    """A call to the `tc serve` API failed. The message is one line for the user."""
+
+
+def join_lines(text: str) -> str:
+    return " ".join(text.split())
 
 
 def print_error(message: str) -> None:
@@ -50,7 +59,9 @@ def report_store_error() -> Iterator[None]:
     try:
         yield
     except duckdb.IOException as error:
-        raise fail(f"{STORE_IN_USE}: {' '.join(str(error).split())}") from error
+        raise fail(f"{STORE_IN_USE}: {join_lines(str(error))}") from error
+    except store.StoreVersionError as error:
+        raise fail(str(error)) from error
 
 
 @contextmanager
@@ -86,12 +97,62 @@ def get_client(config: Config) -> httpx.Client | None:
     )
     try:
         response = client.get("/health", timeout=HEALTH_TIMEOUT_S)
-        if response.status_code == 200 and response.json().get("status") == "ok":
-            return client
-    except (httpx.HTTPError, ValueError):
+        if response.status_code == 200:
+            health = serve.Health.model_validate_json(response.content)
+            if health.status == "ok":
+                return client
+    except (httpx.HTTPError, ValidationError):
         pass
     client.close()
     return None
+
+
+def read_detail(response: httpx.Response) -> str:
+    """Return the `detail` of an error body as one line, or an empty string if it has none."""
+    try:
+        body = response.json()
+    except ValueError:
+        return ""
+    detail = body.get("detail") if isinstance(body, dict) else None
+    return join_lines(str(detail)) if detail else ""
+
+
+def describe_api_error(error: httpx.HTTPError) -> str:
+    """Return one line that is never empty.
+
+    The line is the detail of an error response, the call and the HTTP status of a response
+    without a detail, or the reason why no response came.
+    """
+    if not isinstance(error, httpx.HTTPStatusError):
+        return f"The API call failed: {join_lines(str(error)) or type(error).__name__}"
+    request, response = error.request, error.response
+    status = f"{response.status_code} {response.reason_phrase}".strip()
+    return read_detail(response) or (
+        f"The API call {request.method} {request.url.path} failed with HTTP {status}, "
+        "so read the output of tc serve and try again."
+    )
+
+
+def post_api[T: BaseModel](
+    api: httpx.Client, path: str, schema: type[T], body: dict[str, Any] | None = None
+) -> T:
+    """POST to the `tc serve` API, close `api`, and return the answer as a `schema` record.
+
+    Raise `ApiError` if the call fails or the answer is not a valid record.
+    """
+    try:
+        response = api.post(path, json=body)
+        response.raise_for_status()
+        return schema.model_validate_json(response.content)
+    except httpx.HTTPError as error:
+        raise ApiError(describe_api_error(error)) from error
+    except ValidationError as error:
+        raise ApiError(
+            f"The API answer to POST {path} is not a valid {schema.__name__}, "
+            "so check that tc serve runs the same version as this command."
+        ) from error
+    finally:
+        api.close()
 
 
 def list_app_modules() -> tuple[ModuleType, ...]:
@@ -126,11 +187,9 @@ def build_cli() -> typer.Typer:
                 run, via = demo.run_demo(config), "store"
         else:
             try:
-                response = client.post("/demo")
-                response.raise_for_status()
-            finally:
-                client.close()
-            run, via = store.Run.model_validate(response.json()), "api"
+                run, via = post_api(client, "/demo", store.Run), "api"
+            except ApiError as error:
+                raise fail(str(error)) from error
         typer.echo(f"run_id    {run.run_id}")
         typer.echo(f"status    {run.status}")
         typer.echo(f"trace_id  {run.trace_id}")

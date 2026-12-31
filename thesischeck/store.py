@@ -63,6 +63,28 @@ CREATE TABLE IF NOT EXISTS eval_results (
 );
 """
 
+# Each step moves a store up by one version, and the version of a store is the number of its steps.
+# Add a step at the end only. A store never runs a changed step a second time.
+# A step must also work when its table is missing.
+# A new step needs a hash and a store fixture. See STEP_HASHES in tests/test_migrations.py.
+MIGRATIONS: tuple[str, ...] = (
+    # `documents.sha256` was unique, and DuckDB cannot drop a constraint. The DDL makes the table
+    # again, so the step stops if a row would be lost.
+    """
+    CREATE TABLE IF NOT EXISTS documents (doc_id VARCHAR);
+    SELECT error(
+        'Schema step 1 cannot replace the table documents because it holds ' || count(*)
+        || ' row(s), so move them to another table and try again.'
+    )
+    FROM documents HAVING count(*) > 0;
+    DROP TABLE documents;
+    """,
+)
+
+
+class StoreVersionError(Exception):
+    """The store file has no valid schema version, or a higher one than this code."""
+
 
 class Run(BaseModel):
     run_id: str
@@ -148,11 +170,62 @@ def list_table_modules() -> tuple[ModuleType, ...]:
     return (companies, facts, fetch, macro, prices, filings, passages, search, digest)
 
 
+def ensure_version(con: duckdb.DuckDBPyConnection) -> None:
+    """Give a store without a version its first one: 0 if it has tables, else the last version."""
+    with transaction(con):
+        tables = con.execute("SHOW TABLES").fetchall()
+        if ("schema_version",) in tables:
+            return
+        con.execute("CREATE TABLE schema_version (version INTEGER NOT NULL CHECK (version >= 0))")
+        con.execute("INSERT INTO schema_version VALUES (?)", [0 if tables else len(MIGRATIONS)])
+
+
+def run_next_step(con: duckdb.DuckDBPyConnection) -> bool:
+    """Run the first missing step. Return False if the store has the last version."""
+    with transaction(con):
+        # The read is inside the transaction, so a step that another connection ran is not repeated.
+        versions = con.execute("SELECT version FROM schema_version").fetchall()
+        if len(versions) != 1:
+            raise StoreVersionError(
+                f"The store table schema_version has {len(versions)} rows instead of 1, so replace "
+                "the store file with an intact copy and try again."
+            )
+        [(version,)] = versions
+        # A version table that an early build made has no CHECK, so the table can hold such a row.
+        if version is None or version < 0:
+            raise StoreVersionError(
+                f"The store table schema_version holds {version} instead of a number of steps, so "
+                "replace the store file with an intact copy and try again."
+            )
+        if version > len(MIGRATIONS):
+            raise StoreVersionError(
+                f"The store has schema version {version}, but this code supports only version "
+                f"{len(MIGRATIONS)}, so update thesischeck and try again."
+            )
+        if version == len(MIGRATIONS):
+            return False
+        con.execute(MIGRATIONS[version])
+        con.execute("UPDATE schema_version SET version = ?", [version + 1])
+    return True
+
+
 def connect(path: Path) -> duckdb.DuckDBPyConnection:
+    """Open the store file, run its missing migration steps, and create the missing tables.
+
+    Raise `StoreVersionError` if the store is newer than this code or has no valid version.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     con = duckdb.connect(str(path))
-    for ddl in (DDL, *(module.DDL for module in list_table_modules())):
-        con.execute(ddl)
+    try:
+        ensure_version(con)
+        while run_next_step(con):
+            pass
+        # The DDL can index a column that a step adds, so it runs after the steps.
+        for ddl in (DDL, *(module.DDL for module in list_table_modules())):
+            con.execute(ddl)
+    except BaseException:
+        con.close()
+        raise
     return con
 
 

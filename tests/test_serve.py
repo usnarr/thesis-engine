@@ -1,5 +1,7 @@
+import re
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
+from pathlib import Path
 from types import SimpleNamespace
 
 import duckdb
@@ -208,3 +210,18 @@ class TestLockedStore:
 
         assert response.status_code == 503
         assert response.json()["detail"].startswith("The store is in use by another tc process.")
+
+
+class TestNewerStore:
+    def test_returns_503_with_both_versions_when_store_is_newer_than_the_code(
+        self, client: TestClient, newer_store: Path
+    ):
+        response = client.get("/runs")
+
+        body = response.json()
+        assert response.status_code == 503
+        assert set(body) == {"detail"}
+        # The temp path of the store can hold any number.
+        words = re.findall(r"\w+", body["detail"].replace(str(newer_store), ""))
+        assert {"17", "18"} <= set(words)
+        assert "in use" not in body["detail"]
