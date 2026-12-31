@@ -379,6 +379,20 @@ class TestLoadCommand:
         assert result.exit_code == 1
         assert name in result.output
 
+    @pytest.mark.parametrize("body", [b"<html>", b"", b"\xff", b"[]", b'{"items": 1}'])
+    def test_exits_1_with_one_line_when_api_answer_is_not_a_load_page(
+        self, runner: CliRunner, config_file: Path, monkeypatch: pytest.MonkeyPatch, body: bytes
+    ):
+        api = make_api(lambda request: httpx.Response(200, content=body))
+        monkeypatch.setattr(cli, "get_client", lambda config: api)
+
+        result = run(runner, config_file, "load", "TEST", "--facts")
+
+        [line] = result.output.strip().splitlines()
+        assert result.exit_code == 1
+        assert line.startswith("The API answer to POST /load is not a valid LoadPage")
+        assert api.is_closed
+
 
 class TestLoadThroughApi:
     def test_raises_json_detail_when_body_is_json(self):
@@ -387,11 +401,46 @@ class TestLoadThroughApi:
         with pytest.raises(cli_facts.LoadFailed, match=r"^config is wrong$"):
             cli_facts.load_through_api(api, ["TEST"], ["facts"], None)
 
-    def test_raises_reason_phrase_when_body_is_not_json(self):
-        api = make_api(lambda request: httpx.Response(502, text="<html>Bad Gateway</html>"))
+    def test_joins_the_lines_of_a_detail(self):
+        api = make_api(
+            lambda request: httpx.Response(503, json={"detail": "in use\r\n\n by  42\n"})
+        )
 
-        with pytest.raises(cli_facts.LoadFailed, match=r"^Bad Gateway$"):
+        with pytest.raises(cli_facts.LoadFailed) as caught:
             cli_facts.load_through_api(api, ["TEST"], ["facts"], None)
+
+        assert str(caught.value) == "in use by 42"
+
+    @pytest.mark.parametrize(
+        ("response", "status"),
+        [
+            (httpx.Response(502, text="<html>Bad Gateway</html>"), "502 Bad Gateway"),
+            (httpx.Response(503), "503 Service Unavailable"),
+            (httpx.Response(599), "599"),
+            (httpx.Response(500, json={"detail": " \n"}), "500 Internal Server Error"),
+            (httpx.Response(500, json=["detail"]), "500 Internal Server Error"),
+        ],
+        ids=["html", "empty_body", "status_without_phrase", "blank_detail", "json_list"],
+    )
+    def test_names_call_and_status_when_response_has_no_detail(
+        self, response: httpx.Response, status: str
+    ):
+        api = make_api(lambda request: response)
+
+        with pytest.raises(cli_facts.LoadFailed) as caught:
+            cli_facts.load_through_api(api, ["TEST"], ["facts"], None)
+
+        assert str(caught.value) == (
+            f"The API call POST /load failed with HTTP {status}, "
+            "so read the output of tc serve and try again."
+        )
+
+    def test_joins_the_lines_of_a_transport_error(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ReadError("reset\nby peer")
+
+        with pytest.raises(cli_facts.LoadFailed, match=r"^The API call failed: reset by peer$"):
+            cli_facts.load_through_api(make_api(handler), ["TEST"], ["facts"], None)
 
     def test_names_error_type_when_transport_error_has_no_message(self):
         def handler(request: httpx.Request) -> httpx.Response:

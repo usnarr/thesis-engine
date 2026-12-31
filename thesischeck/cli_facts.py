@@ -64,7 +64,7 @@ def load_through(
 
     A `bulk` load always writes the store file. A ticker or series that fails is a result
     with an `error:` warning. Raise `LoadFailed` with a one-line message when the whole load fails.
-    Raise `typer.Exit` if another process holds the store file.
+    Raise `typer.Exit` if the store cannot be opened.
     """
     api = None if bulk is not None else cli.get_client(config)
     if api is not None:
@@ -87,24 +87,11 @@ def load_through_api(
     body = {"tickers": tickers, "sources": sources, "max_age_days": max_age_days}
     # A load of the universe runs for many minutes, so the read has no timeout.
     limit = cli.CLIENT_TIMEOUT_S
+    api.timeout = (limit, None, limit, limit)
     try:
-        response = api.post("/load", json=body, timeout=(limit, None, limit, limit))
-        if response.is_error:
-            raise LoadFailed(read_detail(response))
-        return api_facts.LoadPage.model_validate(response.json()).items
-    except httpx.HTTPError as error:
-        raise LoadFailed(f"The API call failed: {str(error) or type(error).__name__}") from error
-    finally:
-        api.close()
-
-
-def read_detail(response: httpx.Response) -> str:
-    try:
-        body = response.json()
-    except ValueError:
-        body = None
-    detail = body.get("detail") if isinstance(body, dict) else None
-    return str(detail) if detail else response.reason_phrase
+        return cli.post_api(api, "/load", api_facts.LoadPage, body).items
+    except cli.ApiError as error:
+        raise LoadFailed(str(error)) from error
 
 
 def format_load(result: LoadResult) -> str:
@@ -204,7 +191,7 @@ def load_command(
 def load_universe(config: Config) -> list[str]:
     """Load the companies if the universe file or the SEC list changed, then return the universe.
 
-    Raise `LoadFailed` with a one-line message. Raise `typer.Exit` if the store file is in use.
+    Raise `LoadFailed` with a one-line message. Raise `typer.Exit` if the store cannot be opened.
     """
     with cli.open_store(config) as con:
         try:

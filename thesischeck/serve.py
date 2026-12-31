@@ -84,6 +84,10 @@ def create_app(config: Config, exporter: SpanExporter | None = None) -> FastAPI:
         )
         return JSONResponse(status_code=503, content={"detail": detail})
 
+    @app.exception_handler(store.StoreVersionError)
+    def report_store_version(request: Request, error: store.StoreVersionError) -> JSONResponse:
+        return JSONResponse(status_code=503, content={"detail": str(error)})
+
     @app.get("/health")
     def get_health() -> Health:
         return Health(status="ok", version=version("thesischeck"))
@@ -120,6 +124,6 @@ def create_app(config: Config, exporter: SpanExporter | None = None) -> FastAPI:
 
 
 def serve(config: Config) -> None:
-    # Parallel requests on a new store conflict when each of them creates the tables.
+    # Parallel requests conflict when each of them creates the tables or runs a migration step.
     store.connect(config.store_path).close()
     uvicorn.run(create_app(config), host=config.api_host, port=config.api_port)

@@ -1,4 +1,5 @@
 import json
+import re
 import socket
 import threading
 import time
@@ -176,6 +177,27 @@ def test_exits_1_with_one_line_when_store_is_in_use(
     assert result.exit_code == 1
     assert line.startswith("the store is in use by another tc process")
     assert "Could not set lock on file" in line
+
+
+@pytest.mark.parametrize("args", [("demo",), ("eval", "demo"), ("serve",), ("facts", "TEST")])
+def test_exits_1_with_both_versions_in_one_line_when_store_is_newer_than_the_code(
+    runner: CliRunner,
+    config_file: Path,
+    memory_spans,
+    newer_store: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    args: tuple[str, ...],
+):
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: None)
+
+    result = runner.invoke(cli.build_cli(), [*args, "--config", str(config_file)])
+
+    assert result.exit_code == 1
+    [line] = result.output.strip().splitlines()
+    # The temp path of the store can hold any number.
+    words = re.findall(r"\w+", line.replace(str(newer_store), ""))
+    assert {"17", "18"} <= set(words)
+    assert "in use" not in line
 
 
 class TestEvalCommand:

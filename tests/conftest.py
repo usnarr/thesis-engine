@@ -90,6 +90,16 @@ def locked_store(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture
+def newer_store(config: Config, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Write a store of schema version 18 for code that knows 17 steps."""
+    monkeypatch.setattr(store, "MIGRATIONS", ("SELECT 1",) * 17, raising=False)
+    with duckdb.connect(str(config.store_path)) as con:
+        con.execute("CREATE TABLE schema_version (version INTEGER NOT NULL)")
+        con.execute("INSERT INTO schema_version VALUES (18)")
+    return config.store_path
+
+
+@pytest.fixture
 def tracer(provider: TracerProvider) -> Tracer:
     return provider.get_tracer("tests")
 
